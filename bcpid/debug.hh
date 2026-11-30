@@ -15,9 +15,9 @@
  */
 
 #pragma once
-#include <string>
-#include <cstring>
 #include <cerrno>
+#include <cstring>
+#include <string>
 
 enum LOG_LEVEL {
     LEVEL_ERROR = 0,
@@ -27,16 +27,21 @@ enum LOG_LEVEL {
     LEVEL_MAX
 };
 
-#define ERROR(fmt, ...) \
-    Debug_Log(LEVEL_ERROR, "[%s:%d %s] " fmt "\n", __FILE__, __LINE__, __func__, ##__VA_ARGS__)
-#define WARNING(fmt, ...) \
-    Debug_Log(LEVEL_WARN,  "[%s:%d %s] " fmt "\n", __FILE__, __LINE__, __func__, ##__VA_ARGS__)
-#define INFO(fmt, ...) \
-    Debug_Log(LEVEL_INFO,  "[%s:%d %s] " fmt "\n", __FILE__, __LINE__, __func__, ##__VA_ARGS__)
-#define DEBUG(fmt, ...) \
-    Debug_Log(LEVEL_DEBUG, "[%s:%d %s] " fmt "\n", __FILE__, __LINE__, __func__, ##__VA_ARGS__)
-#define PERROR(fmt, ...) \
-    Debug_Log(LEVEL_ERROR, "[%s:%d %s] " fmt ": %s\n", __FILE__, __LINE__, __func__, ##__VA_ARGS__, strerror(errno))
+#define ERROR(fmt, ...)                                                \
+    Debug_Log(LEVEL_ERROR, "[%s:%d %s] " fmt "\n", __FILE__, __LINE__, \
+        __func__, ##__VA_ARGS__)
+#define WARNING(fmt, ...)                                             \
+    Debug_Log(LEVEL_WARN, "[%s:%d %s] " fmt "\n", __FILE__, __LINE__, \
+        __func__, ##__VA_ARGS__)
+#define INFO(fmt, ...)                                                \
+    Debug_Log(LEVEL_INFO, "[%s:%d %s] " fmt "\n", __FILE__, __LINE__, \
+        __func__, ##__VA_ARGS__)
+#define DEBUG(fmt, ...)                                                \
+    Debug_Log(LEVEL_DEBUG, "[%s:%d %s] " fmt "\n", __FILE__, __LINE__, \
+        __func__, ##__VA_ARGS__)
+#define PERROR(fmt, ...)                                                   \
+    Debug_Log(LEVEL_ERROR, "[%s:%d %s] " fmt ": %s\n", __FILE__, __LINE__, \
+        __func__, ##__VA_ARGS__, strerror(errno))
 
 void Debug_Detach();
 int Debug_OpenLog(const std::string &logPath);

@@ -41,7 +41,7 @@
  ********************************************************************/
 
 static constexpr std::array<std::string_view, LEVEL_MAX> logLevelToPrefix {
-	"ERROR", "WARNING", "INFO", "DEBUG"
+    "ERROR", "WARNING", "INFO", "DEBUG"
 };
 
 static LOG_LEVEL logLevel = LEVEL_INFO;
@@ -57,22 +57,22 @@ static constexpr size_t MAX_LOG = 256;
 static inline size_t
 Debug_Advance(size_t off, int n)
 {
-	const size_t avail = MAX_LOG - off - 1;
+    const size_t avail = MAX_LOG - off - 1;
 
-	if (n <= 0)
-		return off;
-	return off +
-	    (static_cast<size_t>(n) < avail ? static_cast<size_t>(n) : avail);
+    if (n <= 0)
+        return off;
+    return off +
+        (static_cast<size_t>(n) < avail ? static_cast<size_t>(n) : avail);
 }
 
 bool
 Debug_SetLevel(LOG_LEVEL level)
 {
-	if (level >= LEVEL_MAX || level < LEVEL_ERROR) {
-		return false;
-	}
-	logLevel = level;
-	return true;
+    if (level >= LEVEL_MAX || level < LEVEL_ERROR) {
+        return false;
+    }
+    logLevel = level;
+    return true;
 }
 
 /*
@@ -83,79 +83,79 @@ Debug_SetLevel(LOG_LEVEL level)
 void
 Debug_Log(LOG_LEVEL level, const char *fmt, ...)
 {
-	if (level > logLevel || level >= LEVEL_MAX || level < LEVEL_ERROR) {
-		// reject messages more verbose than the configured level
-		return;
-	}
+    if (level > logLevel || level >= LEVEL_MAX || level < LEVEL_ERROR) {
+        // reject messages more verbose than the configured level
+        return;
+    }
 
-	va_list ap;
-	char buf[MAX_LOG];
-	size_t off;
-	int n;
+    va_list ap;
+    char buf[MAX_LOG];
+    size_t off;
+    int n;
 
-	time_t curTime;
-	struct tm tmBuf;
-	time(&curTime);
-	off = strftime(buf, MAX_LOG, "[%Y-%m-%d %H:%M:%S @ thread ",
-	    localtime_r(&curTime, &tmBuf));
+    time_t curTime;
+    struct tm tmBuf;
+    time(&curTime);
+    off = strftime(buf, MAX_LOG, "[%Y-%m-%d %H:%M:%S @ thread ",
+        localtime_r(&curTime, &tmBuf));
 
-	n = snprintf(buf + off, MAX_LOG - off, "%d]", pthread_getthreadid_np());
-	off = Debug_Advance(off, n);
+    n = snprintf(buf + off, MAX_LOG - off, "%d]", pthread_getthreadid_np());
+    off = Debug_Advance(off, n);
 
-	const std::string_view prefix = logLevelToPrefix[level];
-	n = snprintf(buf + off, MAX_LOG - off, "[%.*s] - ", (int)prefix.size(),
-	    prefix.data());
-	off = Debug_Advance(off, n);
+    const std::string_view prefix = logLevelToPrefix[level];
+    n = snprintf(buf + off, MAX_LOG - off, "[%.*s] - ", (int)prefix.size(),
+        prefix.data());
+    off = Debug_Advance(off, n);
 
-	va_start(ap, fmt);
-	n = vsnprintf(buf + off, MAX_LOG - off, fmt, ap);
-	va_end(ap);
-	size_t len = Debug_Advance(off, n);
+    va_start(ap, fmt);
+    n = vsnprintf(buf + off, MAX_LOG - off, fmt, ap);
+    va_end(ap);
+    size_t len = Debug_Advance(off, n);
 
-	if (!detached) {
-		std::cerr.write(buf, len);
-	}
+    if (!detached) {
+        std::cerr.write(buf, len);
+    }
 
-	std::lock_guard<std::mutex> lg(logLock);
-	if (logStream.is_open()) {
-		logStream.write(buf, len);
-	}
+    std::lock_guard<std::mutex> lg(logLock);
+    if (logStream.is_open()) {
+        logStream.write(buf, len);
+    }
 }
 
 static void
 Debug_Terminate()
 {
-	if (logStream.is_open()) {
-		logStream.flush();
-	}
-	std::abort();
+    if (logStream.is_open()) {
+        logStream.flush();
+    }
+    std::abort();
 }
 
 int
 Debug_OpenLog(const std::string &logPath)
 {
-	if (logPath == "") {
-		errno = EINVAL;
-		return -1;
-	}
+    if (logPath == "") {
+        errno = EINVAL;
+        return -1;
+    }
 
-	std::set_terminate(Debug_Terminate);
+    std::set_terminate(Debug_Terminate);
 
-	std::lock_guard<std::mutex> lg(logLock);
-	if (logStream.is_open()) {
-		logStream.close();
-	}
+    std::lock_guard<std::mutex> lg(logLock);
+    if (logStream.is_open()) {
+        logStream.close();
+    }
 
-	logStream.open(logPath.c_str(), std::fstream::out | std::fstream::app);
-	if (!logStream.is_open()) {
-		return -1;
-	}
+    logStream.open(logPath.c_str(), std::fstream::out | std::fstream::app);
+    if (!logStream.is_open()) {
+        return -1;
+    }
 
-	return 0;
+    return 0;
 }
 
 void
 Debug_Detach()
 {
-	detached = true;
+    detached = true;
 }
