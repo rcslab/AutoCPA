@@ -9,6 +9,8 @@ LIBBCPI=bcpi
 LIBBCPI=bcpi_pie
 .endif
 
+CXXSTD=c++23
+CXXFLAGS+= -Wall -Wextra -Werror
 LDADD= -L../libbcpi -l${LIBBCPI} -lz -ldwarf -lelf
 
 MAN=

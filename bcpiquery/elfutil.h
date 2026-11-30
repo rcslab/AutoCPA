@@ -1,6 +1,8 @@
-
 #ifndef _BCPI_ELFUTIL_H_
 #define _BCPI_ELFUTIL_H_
+
+#include <libdwarf.h>
+#include <string>
 
 void flush_objcache();
 int search_addr(

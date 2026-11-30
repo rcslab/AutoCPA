@@ -2,25 +2,17 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 
-#include <errno.h>
 #include <getopt.h>
 #include <libdwarf.h>
 #include <libelf.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
+#include <string>
 #include <strings.h>
 #include <sysexits.h>
-#include <time.h>
 #include <unistd.h>
-
-#include <algorithm>
-#include <filesystem>
-#include <iostream>
-#include <string>
-
-#include "../libbcpi/libbcpi.h"
+#include <vector>
 
 #define DECL_COMMAND(_x)                      \
 	int _x##_cmd(int argc, char *argv[]); \

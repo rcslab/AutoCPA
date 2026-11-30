@@ -1,22 +1,20 @@
 #include <sys/cdefs.h>
 #include <sys/utsname.h>
 
+#include <algorithm>
 #include <assert.h>
-#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 #include <strings.h>
 #include <time.h>
-#include <zlib.h>
-
-#include <algorithm>
-#include <string>
 #include <unordered_map>
 #include <vector>
+#include <zlib.h>
 
-#include "libbcpi.h"
+#include "libbcpi.hh"
 
 struct bcpi_serializer {
 	int max_size;
@@ -603,7 +601,7 @@ bcpi_save(const bcpi_record &record, char **buffer, int *size)
 	 *
 	 * The on disk structure is as follows:
 	 *
-	 * unix timestamp: 8 bytes
+	 * unix timestamp in milliseconds: 8 bytes
 	 * name of system: variable length string
 	 * number of counters recorded: 1 byte
 	 * array of counter names: variable length strings one after the other
@@ -939,6 +937,8 @@ bcpi_save_file(const bcpi_record &r, const char *f)
 
 	if (status <= 0) {
 		perror("fwrite");
+		fclose(file);
+		return -1;
 	}
 
 	status = fclose(file);
@@ -1095,8 +1095,8 @@ bcpi_edge_sort(int index, std::vector<bcpi_edge *> &sorted_edges)
 void
 bcpi_print_summary(const bcpi_record &r)
 {
-	time_t tend = r.epoch_end;
-	struct tm *t = gmtime(&tend);
+	const time_t tend = r.epoch_end / 1000;
+	struct tm *t = localtime(&tend);
 	char time_buffer[128];
 
 	strftime(time_buffer, 127, "%c", t);

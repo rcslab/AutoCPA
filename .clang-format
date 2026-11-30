@@ -1,8 +1,8 @@
-# $FreeBSD$
 # Basic .clang-format
 ---
 BasedOnStyle: WebKit
 AlignAfterOpenBracket: DontAlign
+AlignConsecutiveMacros: AcrossEmptyLines
 AlignConsecutiveAssignments: false
 AlignConsecutiveDeclarations: false
 AlignEscapedNewlines: Left
@@ -52,7 +52,11 @@ ForEachMacros:
   - ARB_FOREACH_REVERSE
   - ARB_FOREACH_REVERSE_FROM
   - ARB_FOREACH_REVERSE_SAFE
+  - BIT_FOREACH_ISCLR
+  - BIT_FOREACH_ISSET
   - CPU_FOREACH
+  - CPU_FOREACH_ISCLR
+  - CPU_FOREACH_ISSET
   - FOREACH_THREAD_IN_PROC
   - FOREACH_PROC_IN_SYSTEM
   - FOREACH_PRISON_CHILD
@@ -91,6 +95,7 @@ ForEachMacros:
   - TAILQ_FOREACH_SAFE
   - VM_MAP_ENTRY_FOREACH
   - VM_PAGE_DUMP_FOREACH
+SpaceBeforeParens: ControlStatementsExceptForEachMacros
 IndentCaseLabels: false
 IndentPPDirectives: None
 Language: Cpp
@@ -121,7 +126,7 @@ IncludeCategories:
     SortPriority: 23
   - Regex: '^<sys.*/'
     Priority: 2
-    SortPriority: 25
+    SortPriority: 24
   - Regex: '^<vm/vm\.h>'
     Priority: 3
     SortPriority: 30
@@ -146,14 +151,11 @@ IncludeCategories:
   - Regex: '^<(fs|nfs(|client|server)|ufs)/'
     Priority: 8
     SortPriority: 80
-  - Regex: '^<[^/].*\.h>'
+  - Regex: '^<[^/].*'
     Priority: 9
     SortPriority: 90
-  - Regex: '^<[^/].*>'
-    Priority: 11
-    SortPriority: 99
-  - Regex: '^\".*\.h\"'
-    Priority: 12
+  - Regex: '^\".*\"'
+    Priority: 10
     SortPriority: 100
 # LLVM's header include ordering style is almost the exact opposite of ours.
 # Unfortunately, they have hard-coded their preferences into clang-format.
@@ -162,7 +164,7 @@ IncludeCategories:
 # http://llvm.org/docs/CodingStandards.html#include-style
 IncludeIsMainRegex: 'BLAH_DONT_MATCH_ANYTHING'
 SortIncludes: true
-KeepEmptyLinesAtTheStartOfBlocks: true
+KeepEmptyLinesAtTheStartOfBlocks: false
 TypenameMacros:
   - ARB_ELMTYPE
   - ARB_HEAD

@@ -1,5 +1,7 @@
-
 #pragma once
+
+#include <string>
+#include <vector>
 
 struct util_file_filter {
 	bool verbose = false;

@@ -9,6 +9,8 @@ GHIDRA_DATE=20250219
 GHIDRA_ROOT=${GHIDRA_ROOT:-"$GHIDRA/$GHIDRA_VERSION"}
 GHIDRA_PROJECTS=${GHIDRA_PROJECTS:-"$GHIDRA/projects"}
 
+NCPUS=${NCPUS:-$(sysctl -n hw.ncpu)}
+
 ghidra_headless() {
     # Clear the cache of .class files in case they're out of sync
     OSGI_DIR="$GHIDRA_CONFIG/osgi/compiled-bundles"

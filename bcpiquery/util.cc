@@ -1,5 +1,4 @@
 
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,7 +10,6 @@
 #include <filesystem>
 #include <string>
 
-#include "../libbcpi/libbcpi.h"
 #include "util.h"
 
 #define BCPI_UTIL_SYSTEM_DEBUG_INFO_PATH "/usr/lib/debug"
@@ -55,12 +53,11 @@ util_filter_files(struct util_file_filter *u)
 			continue;
 
 		/*
-		 * bcpi_2021-02-16_16:25:23_hostname.bin
-		 * 0    0                 2 2
-		 * 0    6                 4 6
+		 * bcpi_2021-02-16_16:25:23:123_hostname.bin
+		 * date is YYYY-MM-DD_HH:MM:SS:MS
 		 */
-		date = filename.substr(5, 19);
-		hostname = filename.substr(25, filename.size() - 29);
+		date = filename.substr(5, 23);
+		hostname = filename.substr(29, filename.size() - 33);
 
 		if (u->filter_hostname != "" && u->filter_hostname != hostname)
 			continue;

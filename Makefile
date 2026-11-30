@@ -3,10 +3,10 @@ SUBDIR = libbcpi bcpid bcpiquery
 .ifdef WITH_DEBUG
 CXXFLAGS = -Og -DBCPID_DEBUG
 .else
-CXXFLAGS = -O3
+CXXFLAGS = -O2
 .endif
 
-CXXFLAGS += -g -std=c++20 -Wall -Wextra -Werror -Wno-missing-field-initializers
+CXXFLAGS += -g
 
 .dinclude "Makefile.local"
 

@@ -1,5 +1,5 @@
 PROG_CXX=bcpid
-SRCS= bcpid.cc debug.cc
+SRCS= bcpid.cc debug.cc pmc.cc ibs.cc util.cc
 
 .include <bsd.opts.mk>
 
@@ -9,7 +9,9 @@ LIBBCPI=bcpi
 LIBBCPI=bcpi_pie
 .endif
 
-LDADD=-L../libbcpi -l${LIBBCPI} -lelf -lkvm -lpmc -lm -lexecinfo -lprocstat -lpthread -lz
+CXXSTD=c++23
+CXXFLAGS+= -Wall -Wextra -Werror -Wtautological-unsigned-zero-compare
+LDADD=-L../libbcpi -l${LIBBCPI} -lelf -lkvm -lpmc -lm -lprocstat -lpthread -lz
 
 MAN=
 

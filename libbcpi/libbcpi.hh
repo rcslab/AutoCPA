@@ -53,7 +53,6 @@ struct bcpi_record {
 	uint16_t minor_version;
 	uint32_t flags;
 	std::string system_name;
-	uint64_t epoch_start;
 	uint64_t epoch_end;
 	std::vector<std::string> counters;
 	std::vector<bcpi_object> objects;

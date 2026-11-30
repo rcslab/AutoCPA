@@ -3,7 +3,6 @@
 
 #include <dwarf.h>
 #include <err.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <gelf.h>
 #include <libdwarf.h>

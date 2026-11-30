@@ -2,7 +2,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 
-#include <errno.h>
+#include <algorithm>
 #include <getopt.h>
 #include <libdwarf.h>
 #include <libelf.h>
@@ -10,17 +10,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 #include <strings.h>
 #include <sysexits.h>
 #include <time.h>
 #include <unistd.h>
 
-#include <algorithm>
-#include <filesystem>
-#include <iostream>
-#include <string>
-
-#include "../libbcpi/libbcpi.h"
+#include "../libbcpi/libbcpi.hh"
 #include "elfutil.h"
 #include "util.h"
 

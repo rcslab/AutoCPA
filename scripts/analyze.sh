@@ -48,7 +48,7 @@ if [ "$FULL" != "${FULL%.csv}" ]; then
 fi
 
 if [ ! -e "$GHIDRA_PROJECTS/$SHORT.gpr" ]; then
-    ghidra_headless "$SHORT" -import "$FULL" -max-cpu 24
+    ghidra_headless "$SHORT" -import "$FULL" -max-cpu "$NCPUS"
 fi
 
-ghidra_headless "$SHORT" -max-cpu 24 -noanalysis -scriptPath "$ROOT/scripts" -postScript "$ANALYSIS.java" "$@"
+ghidra_headless "$SHORT" -max-cpu "$NCPUS" -noanalysis -scriptPath "$ROOT/scripts" -postScript "$ANALYSIS.java" "$@"

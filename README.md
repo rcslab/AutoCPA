@@ -5,7 +5,7 @@ Installation
 ------------
 
 Platforms:
- - FreeBSD 12+
+ - FreeBSD 16-CURRENT
 
 ```
 $ make
@@ -38,16 +38,22 @@ This path can be customized with the `GHIDRA_PROJECTS` environment variable.
 Getting Started
 ---------------
 
-Our bcpid collection daemon can should be run as root and records will be 
-placed in `/var/tmp`.  The daemon can also be run in foreground mode for 
-testing as with `-f` parameter and you change the output directory using the 
+Our bcpid collection daemon should be run as root and records will be
+placed in `/var/tmp`.  The daemon can also be run in foreground mode for
+testing as with `-f` parameter and you change the output directory using the
 `-o` parameter.
 
-The default counters are picked up `conf/ARCH_NAME.conf` where architecture 
-name is displayed in the first line of `pmccontrol -l`.  The configuration file 
-accepts pmc formatted comma separated parameters to the counters.  We also 
-include several additional parameters `sample_rate`, `sample_ratio` and 
-`label`.
+By default the counters are read from `ARCH_NAME.conf` in the current
+directory, where architecture name is displayed in the first line of
+`pmccontrol -l`.  Use `-c FILE` to use a specific configuration file.  Each
+line configures one counter as `|`-separated `key=value` pairs with a mandatory
+`counter=` and an optional `label=`, for example:
+
+```
+counter=inst_retired.any|label=instructions
+```
+
+We also include the additional parameters `sample_rate` and `sample_ratio`.
 
 Sampling can be done at a fixed rate or adaptive rate.  For fixed counters 
 specify the `sample_rate`.  For adaptive counters specify the `sample_ratio` 

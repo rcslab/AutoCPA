@@ -8,6 +8,9 @@
 *.csv
 *.core
 .*.swp
+*.cache
+compile_commands.json
+.zed
 .depend
 Makefile.local
 

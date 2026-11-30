@@ -1,6 +1,7 @@
 #include <sys/param.h>
 #include <sys/event.h>
 #include <sys/mman.h>
+#include <sys/pmc.h>
 #include <sys/queue.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -9,31 +10,41 @@
 #include <sys/user.h>
 #include <sys/utsname.h>
 
+#include <algorithm>
+#include <assert.h>
+#include <cerrno>
 #include <err.h>
 #include <fcntl.h>
 #include <kenv.h>
 #include <libprocstat.h>
+#include <map>
+#include <memory>
 #include <pmc.h>
 #include <pmclog.h>
 #include <pthread.h>
+#include <set>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 #include <strings.h>
 #include <sysexits.h>
 #include <unistd.h>
-#include <zlib.h>
-
-#include <algorithm>
-#include <map>
-#include <set>
-#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <zlib.h>
 
-#include "../libbcpi/libbcpi.h"
-#include "debug.h"
+#include "../libbcpi/libbcpi.hh"
+#include "bcpid.hh"
+#include "debug.hh"
+#include "ibs.hh"
+#include "pmc.hh"
+#include "util.hh"
+
+static constexpr LOG_LEVEL BCPID_DEFAULT_LOG_LEVEL = LEVEL_WARN;
+static_assert(BCPID_DEFAULT_LOG_LEVEL >= LEVEL_ERROR &&
+    BCPID_DEFAULT_LOG_LEVEL < LEVEL_MAX);
 
 // Special kqueue identifier for periodic timer
 #define BCPID_TIMER_MAGIC 0xbcd1d
@@ -93,16 +104,72 @@ struct bcpid_pmc_cpu {
 	pmc_id_t pmcs[BCPI_MAX_NUM_COUNTER];
 };
 
+class bcpid_virt_counter;
+
+struct bcpid_virt_counter_spec_context {
+	bcpid_virt_counter &vctr;
+};
+
+class bcpid_virt_counter {
+	DISABLE_COPY_MOVE(bcpid_virt_counter);
+
+    public:
+	unsigned int idx;
+	unsigned long hits;
+	// counter interface
+	// owned by the parent spec
+	bcpid_virt_counter_spec *spec;
+
+	std::unique_ptr<bcpid_virt_counter_spec_context> ctx;
+
+	bcpid_virt_counter() = delete;
+	explicit bcpid_virt_counter(unsigned int _idx,
+	    bcpid_virt_counter_spec *_spec)
+	    : idx(_idx)
+	    , hits(0)
+	    , spec(_spec)
+	{
+	}
+};
+
 // Keep track of counters allocated
-struct bcpid_pmc_counter {
-	bool is_valid;
-	uint64_t hits;
-	std::string name;
-	std::string label;
-	int sample_rate;
-	int sample_ratio;
-	bool callchain;
-	bool usercallchain;
+class bcpid_phys_counter {
+	DISABLE_COPY_MOVE(bcpid_phys_counter);
+
+    public:
+	struct args {
+		unsigned int sample_rate;
+		unsigned int sample_ratio;
+		bool usercallchain;
+		bool callchain;
+	};
+	// internal statistics to keep
+	unsigned int idx;
+	unsigned long hits;
+	args bcpid_args;
+
+	// phys counter interface
+	std::unique_ptr<bcpid_phys_counter_spec> spec;
+
+	// virt counters
+	std::vector<std::unique_ptr<bcpid_virt_counter>> children;
+
+	explicit bcpid_phys_counter(unsigned int _idx, const args &_args,
+	    std::unique_ptr<bcpid_phys_counter_spec> _spec,
+	    std::vector<std::unique_ptr<bcpid_virt_counter>> _children)
+	    : idx(_idx)
+	    , hits(0)
+	    , bcpid_args(_args)
+	    , spec(std::move(_spec))
+	    , children(std::move(_children))
+	{
+	}
+
+	~bcpid_phys_counter()
+	{
+		children.clear();
+		spec = nullptr;
+	}
 };
 
 // Represent a distinct object file (executable or dynamic library)
@@ -167,6 +234,13 @@ struct bcpid_pc_node {
 	int tmp_archive_node_index;
 };
 
+// contexts for callchain event and virt counters
+struct bcpid_callchain_context {
+	bcpid &b;
+	bcpid_phys_counter &pctr;
+	bcpid_program &proc;
+};
+
 // various debug counters
 enum bcpid_debug_counter {
 	bcpid_debug_empty_mapin_name,
@@ -179,6 +253,8 @@ enum bcpid_debug_counter {
 	bcpid_debug_callchain_proc_init_fail,
 	bcpid_debug_callchain_counter_gone,
 	bcpid_debug_callchain_pc_skip,
+	bcpid_debug_callchain_proc_callback_fail,
+	bcpid_debug_callchain_events,
 	bcpid_debug_counter_max,
 };
 
@@ -232,29 +308,35 @@ struct bcpid {
 	 */
 	bool first_callchain;
 
-	uint64_t debug_counter[bcpid_debug_counter_max];
+	std::array<uint64_t, bcpid_debug_counter_max> debug_counter;
 
-	bcpid_pmc_counter pmc_ctrs[BCPI_MAX_NUM_COUNTER];
-	bcpid_pmc_cpu pmc_cpus[BCPID_MAX_CPU];
-	bcpid_pmclog_event pmclog_events[BCPID_MAX_NUM_PMCLOG_EVENTS];
+	// physical counters, each pctr maps to an actual hardware counter
+	std::array<std::unique_ptr<bcpid_phys_counter>, BCPI_MAX_NUM_COUNTER>
+	    phys_ctrs;
+
+	// virtual counters, each pctr can create multiple vctrs for bcpi record
+	// virt_ctrs are owned by their parent phys_ctrs and share the same
+	// lifecycle currently sharing the same MAX count because ich bin lazy.
+	// trivial to increase.
+	std::array<bcpid_virt_counter *, BCPI_MAX_NUM_COUNTER> virt_ctrs;
+
+	std::array<bcpid_pmc_cpu, BCPID_MAX_CPU> pmc_cpus;
+	std::array<bcpid_pmclog_event, BCPID_MAX_NUM_PMCLOG_EVENTS>
+	    pmclog_events;
 
 	int kevent_in_size;
 	int kevent_out_size;
-	struct kevent kevent_in_batch[BCPID_KEVENT_MAX_BATCH_SIZE];
-	struct kevent kevent_out_batch[BCPID_KEVENT_MAX_BATCH_SIZE];
+	std::array<struct kevent, BCPID_KEVENT_MAX_BATCH_SIZE> kevent_in_batch;
+	std::array<struct kevent, BCPID_KEVENT_MAX_BATCH_SIZE> kevent_out_batch;
 
-	std::unordered_map<pmc_id_t, bcpid_pmc_counter *> pmcid_to_counter;
+	std::unordered_map<pmc_id_t, bcpid_phys_counter *>
+	    pmcid_to_phys_counter;
 	std::unordered_map<int, bcpid_program *> pid_to_program;
 	std::unordered_map<std::string, bcpid_object *> path_to_object;
 
 	std::string config_file;
-	int default_count;
-	std::string default_pmc;
 	std::string default_output_dir;
-	bool pmc_override;
 	int64_t target_cpu;
-
-	bool adaptive;
 
 	std::vector<bcpid_kernel_object> kernel_objects;
 
@@ -292,8 +374,10 @@ static const char *g_bcpid_debug_counter_name[] = {
 	"bcpid_debug_callchain_self_fire",
 	"bcpid_debug_callchain_proc_init_fail",
 	"bcpid_debug_callchain_counter_gone", "bcpid_debug_callchain_pc_skip",
-	"bcpid_debug_counter_max", nullptr
+	"bcpid_debug_callchain_proc_callback_fail",
+	"bcpid_debug_callchain_events"
 };
+static_assert(std::size(g_bcpid_debug_counter_name) == bcpid_debug_counter_max);
 
 static void
 bcpid_debug_counter_increment(bcpid *b, enum bcpid_debug_counter ctr)
@@ -428,13 +512,13 @@ bcpid_pmclog_thread_main(void *arg)
 static void
 bcpid_report_pmc_ctr(bcpid *b)
 {
-	for (int i = 0; i < BCPI_MAX_NUM_COUNTER; ++i) {
-		if (!b->pmc_ctrs[i].is_valid) {
+	for (std::size_t i = 0; i < b->phys_ctrs.size(); ++i) {
+		const auto *ctr = b->phys_ctrs[i].get();
+		if (!ctr) {
 			continue;
 		}
 
-		bcpid_pmc_counter *spec = &b->pmc_ctrs[i];
-		MSG("%s: %ld", spec->name.c_str(), spec->hits);
+		INFO("%s: %lu", ctr->spec->get_name().c_str(), ctr->hits);
 	}
 }
 
@@ -580,10 +664,9 @@ bcpid_garbage_collect(bcpid *b)
 static int
 bcpid_num_active_counter(bcpid *b)
 {
-	int num_counter = 0;
-	for (int i = 0; i < BCPI_MAX_NUM_COUNTER; ++i) {
-		bcpid_pmc_counter *ctr = &b->pmc_ctrs[i];
-		if (!ctr->is_valid) {
+	auto num_counter = 0;
+	for (std::size_t i = 0; i < b->phys_ctrs.size(); ++i) {
+		if (!b->phys_ctrs[i]) {
 			continue;
 		}
 
@@ -597,8 +680,8 @@ bcpid_num_active_counter(bcpid *b)
  * are obliterated
  */
 
-static void
-bcpid_save(bcpid *b)
+static int
+bcpid_save(bcpid *b, bool always_flush = false)
 {
 	bcpi_record record;
 
@@ -606,43 +689,39 @@ bcpid_save(bcpid *b)
 	record.minor_version = BCPI_MINOR_VERSION;
 	record.flags = BCPI_DEFAULT_FLAGS;
 
-	record.epoch_end = time(nullptr);
+	struct timespec now;
+	if (clock_gettime(CLOCK_REALTIME, &now) == -1) {
+		PERROR("clock_gettime");
+		return -1;
+	}
+
+	record.epoch_end = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 
 	// Embed system description in the file
 	struct utsname uts;
 	int status = uname(&uts);
+	char system_name[255];
 	if (status < 0) {
 		PERROR("uname");
-		record.system_name = "";
+		std::strncpy(system_name, "unknown", sizeof(system_name));
 	} else {
-		char system_name[255];
-		snprintf(system_name, 255, "%s %s %s %s %s", uts.sysname,
-		    uts.release, uts.version, uts.nodename, uts.machine);
-		record.system_name = system_name;
+		std::snprintf(system_name, sizeof(system_name),
+		    "%s %s %s %s %s", uts.sysname, uts.nodename, uts.release,
+		    uts.version, uts.machine);
 	}
+
+	record.system_name = system_name;
 
 	int name_index = 0;
 	int index_mapping[BCPI_MAX_NUM_COUNTER];
-	for (int i = 0; i < BCPI_MAX_NUM_COUNTER; ++i) {
-		bcpid_pmc_counter *ctr = &b->pmc_ctrs[i];
-		if (!ctr->is_valid) {
+	for (std::size_t i = 0; i < b->virt_ctrs.size(); ++i) {
+		const bcpid_virt_counter *ctr = b->virt_ctrs[i];
+		if (!ctr) {
 			continue;
 		}
-
-		record.counters.emplace_back(ctr->label);
+		record.counters.emplace_back(ctr->spec->get_label());
 		index_mapping[name_index] = i;
 		++name_index;
-	}
-
-	int num_object __unused = 0;
-	for (auto &object_it : b->path_to_object) {
-		bcpid_object *object = object_it.second;
-
-		if (!object->node_map.size()) {
-			continue;
-		}
-
-		++num_object;
 	}
 
 	int object_index = 0;
@@ -730,36 +809,42 @@ bcpid_save(bcpid *b)
 		}
 	}
 
-	struct tm *t = gmtime((time_t *)&record.epoch_end);
+	struct tm *t = localtime(&now.tv_sec);
 	char time_buffer[128];
 
-	strftime(time_buffer, 127, "%F_%T", t);
+	strftime(time_buffer, sizeof(time_buffer), "%F_%T", t);
 
 	char file_name[256];
-	snprintf(file_name, 255, "%s/bcpi_%s_%s.bin",
-	    b->default_output_dir.c_str(), time_buffer, uts.nodename);
+	snprintf(file_name, sizeof(file_name), "%s/bcpi_%s:%03ld.bin",
+	    b->default_output_dir.c_str(), time_buffer, now.tv_nsec / 1000000);
 	status = bcpi_save_file(record, file_name);
-	if (status) {
-		SYSERROR("File save failed!");
-		return;
+	if (status != 0) {
+		PERROR("bcpi_save_file");
+	} else {
+		INFO("saved at %s", file_name);
 	}
 
 #ifdef BCPID_DEBUG
-	{
+	if (status == 0) {
 		bcpi_record reverse_record;
 
 		status = bcpi_load_file(file_name, &reverse_record);
 		if (status) {
-			SYSERROR("File save corrupt!");
-			return;
+			ERROR("File save corrupt!");
+			return status;
 		}
 		bcpi_is_equal(record, reverse_record);
 	}
 #endif
 
-	bcpid_garbage_collect(b);
+	if (status == 0 || always_flush) {
+		bcpid_garbage_collect(b);
+		if (status != 0) {
+			WARNING("flushing recorded data regardless...");
+		}
+	}
 
-	MSG("saved at %s", file_name);
+	return status;
 }
 
 /*
@@ -907,21 +992,14 @@ bcpid_init_proc(bcpid *b, int pid)
 	return exec;
 }
 
-// Get counter index using pointer arithmetic.
-static int
-bcpid_get_pmc_counter_index(bcpid *b, bcpid_pmc_counter *c)
-{
-	return c - b->pmc_ctrs;
-}
-
 /*
- * Handle a call chain event received from PMCLOG. Main objective
- * is to walk the entire call chain, possibly creating vertices and
- * edges in the meantime, and increment counters along the way.
+ * Handle a call chain event received from PMCLOG.
  */
 static void
 bcpid_event_handler_callchain(bcpid *b, const struct pmclog_ev *ev)
 {
+	bcpid_debug_counter_increment(b, bcpid_debug_callchain_events);
+
 	if (!b->first_callchain) {
 		bcpid_replay_kernel_objects(b);
 		b->first_callchain = true;
@@ -950,52 +1028,21 @@ bcpid_event_handler_callchain(bcpid *b, const struct pmclog_ev *ev)
 		proc = it->second;
 	}
 
-	bcpid_pmc_counter *spec;
-	auto sit = b->pmcid_to_counter.find(cc->pl_pmcid);
-	if (sit == b->pmcid_to_counter.end()) {
+	bcpid_phys_counter *pctr;
+	auto sit = b->pmcid_to_phys_counter.find(cc->pl_pmcid);
+	if (sit == b->pmcid_to_phys_counter.end()) {
 		bcpid_debug_counter_increment(
 		    b, bcpid_debug_callchain_counter_gone);
 		return;
 	}
 
-	spec = sit->second;
-	++spec->hits;
+	pctr = sit->second;
+	pctr->hits++;
 
-	int spec_index = bcpid_get_pmc_counter_index(b, spec);
-
-	int chain_len = cc->pl_npc;
-	if (chain_len <= 0) {
-		return;
-	}
-
-	bcpid_pc_node *from_node = bcpid_get_node_from_pc(b, proc,
-	    cc->pl_pc[0]);
-	if (from_node) {
-		++from_node->end_ctr[spec_index];
-	} else {
-		bcpid_debug_counter_increment(b, bcpid_debug_callchain_pc_skip);
-	}
-
-	for (int i = 1; i < chain_len; ++i) {
-		bcpid_pc_node *to_node = from_node;
-		from_node = bcpid_get_node_from_pc(b, proc, cc->pl_pc[i]);
-
-		if (!to_node || !from_node) {
-			bcpid_debug_counter_increment(b,
-			    bcpid_debug_callchain_pc_skip);
-			continue;
-		}
-
-		auto map = &to_node->incoming_edge_map;
-		auto [eit, fresh] = map->try_emplace(from_node);
-		auto edge = &eit->second;
-		if (fresh) {
-			memset(edge->hits, 0, sizeof(edge->hits));
-			edge->from = from_node;
-			edge->to = to_node;
-			++b->num_edge;
-		}
-		++edge->hits[spec_index];
+	bcpid_callchain_context ctx { *b, *pctr, *proc };
+	if (pctr->spec->process_callchain(*cc, ctx) != 0) {
+		bcpid_debug_counter_increment(b,
+		    bcpid_debug_callchain_proc_callback_fail);
 	}
 }
 
@@ -1028,9 +1075,14 @@ bcpid_event_handler_proc_exec(bcpid *b, const struct pmclog_ev *ev)
 			return;
 		}
 
-		MSG("Saving because of updated executable: %s",
+		INFO("Saving because of updated executable: %s",
 		    main_object_path);
-		bcpid_save(b);
+
+		// if we can't dump old data to disk and
+		// the new process is also a mismatched binary
+		// we can't keep rolling due to incorrect records otherwise
+		// so we just always flush the old data
+		bcpid_save(b, true);
 	}
 }
 
@@ -1115,182 +1167,102 @@ bcpid_kevent_set(bcpid *b, uintptr_t ident, short filter, u_short flags,
 	b->kevent_in_size++;
 }
 
-static void
-bcpid_pmc_init(bcpid *b __unused)
+static bool
+bcpid_parse_conf_entry(const std::string &entry,
+    bcpid_phys_counter::args &bcpid_args,
+    std::unordered_map<std::string, std::string> &pctr_spec_args)
 {
-	int status;
-
-	status = pmc_init();
-	if (status < 0) {
-		PERROR("pmc_init");
-		exit(1);
-	}
-}
-
-static std::vector<std::string>
-string_split(const std::string &str, const std::string &delim)
-{
-	size_t last = 0;
-	size_t next;
-	std::vector<std::string> retval;
-
-	while ((next = str.find(delim, last)) != std::string::npos) {
-		retval.push_back(str.substr(last, next - last));
-		last = next + delim.length();
-	}
-
-	retval.push_back(str.substr(last, -1));
-
-	return retval;
-}
-
-static std::string
-string_join(const std::vector<std::string> &vstr, const std::string &delim)
-{
-	std::string str = "";
-
-	for (auto &c : vstr) {
-		if (str.length() != 0)
-			str += delim;
-		str += c;
-	}
-
-	return str;
-}
-
-/*
- * Allocate a PMC counter on all CPUs.
- */
-static void
-bcpid_alloc_pmc(bcpid *b, const std::string &name, int count = -1)
-{
-	bcpid_pmc_counter *ctr = nullptr;
-	int counter_index = 0;
-
-	for (int i = 0; i < BCPI_MAX_NUM_COUNTER; ++i) {
-		bcpid_pmc_counter *c = &b->pmc_ctrs[i];
-		if (c->is_valid) {
+	for (auto &raw : util::string_split(entry, "|")) {
+		const std::string tok = util::string_strip(raw);
+		if (tok.empty()) {
 			continue;
 		}
 
-		ctr = c;
-		counter_index = i;
-		break;
-	}
+		const size_t eq = tok.find("=");
+		if (eq == std::string::npos || eq == 0) {
+			// strictly tok=value, bare tokens are rejected
+			return false;
+		}
 
-	if (!ctr) {
-		MSG("cannot add %s: all %d pmcs allocated", name.c_str(),
-		    BCPI_MAX_NUM_COUNTER);
-		return;
-	}
-	MSG("allocating %s", name.c_str());
+		const std::string key = util::string_strip(tok.substr(0, eq));
+		const std::string value = util::string_strip(
+		    tok.substr(eq + 1));
+		if (key.empty() || value.empty()) {
+			return false;
+		}
 
-	ctr->hits = 0;
-	ctr->sample_rate = (count == -1) ? b->default_count : count;
-	ctr->sample_ratio = 1;
-	ctr->label = "";
-	ctr->callchain = false;
-	ctr->usercallchain = false;
-
-	auto vname = string_split(name, ",");
-	for (auto p = vname.begin(); p != vname.end(); p++) {
-		size_t val = p->find("=") + 1;
-		if (p->starts_with("sample_rate=")) {
-			ctr->sample_rate = std::stoll(p->substr(val));
-			ctr->sample_ratio = 0;
-			vname.erase(p--);
-		}
-		if (p->starts_with("sample_ratio=")) {
-			ctr->sample_ratio = std::stoll(p->substr(val));
-			vname.erase(p--);
-		}
-		if (p->starts_with("label=")) {
-			ctr->label = p->substr(val);
-			vname.erase(p--);
-		}
-		if (p->starts_with("callchain")) {
-			ctr->callchain = true;
-			vname.erase(p--);
-		}
-		if (p->starts_with("usercallchain")) {
-			ctr->usercallchain = true;
-			vname.erase(p--);
+		// grab sample_rate and sample_ratio
+		if (key == "sample_rate") {
+			if (!util::string_to_int(value,
+				bcpid_args.sample_rate)) {
+				return false;
+			}
+		} else if (key == "sample_ratio") {
+			if (!util::string_to_int(value,
+				bcpid_args.sample_ratio)) {
+				return false;
+			}
+		} else if (key == "usercallchain") {
+			bcpid_args.usercallchain = (value == "1");
+		} else if (key == "callchain") {
+			bcpid_args.callchain = (value == "1");
+		} else {
+			pctr_spec_args.insert_or_assign(key, value);
 		}
 	}
+	return true;
+}
 
-	if (ctr->sample_ratio) {
-		b->adaptive = true;
-	}
-
-	ctr->name = string_join(vname, ",");
-	if (ctr->label == "") {
-		ctr->label = ctr->name;
-	}
-
-	for (int i = 0; i < b->num_cpu; ++i) {
-		bcpid_pmc_cpu *cpu = &b->pmc_cpus[i];
-		pmc_id_t pmc_id;
-		uint32_t flags = 0;
-
-		flags |= (ctr->callchain) ? PMC_F_CALLCHAIN : 0;
-		flags |= (ctr->usercallchain) ?
-			  (PMC_F_USERCALLCHAIN | PMC_F_CALLCHAIN) :
-			  0;
-
-		int status = pmc_allocate(ctr->name.c_str(), PMC_MODE_SS, flags,
-		    i, &pmc_id, ctr->sample_rate);
-		if (status < 0) {
-			PERROR("pmc_allocate");
-			goto fail;
+static int
+bcpid_find_free_phys_counter_idx(const bcpid &b)
+{
+	int ret = 0;
+	for (auto &c : b.phys_ctrs) {
+		if (c == nullptr) {
+			return ret;
 		}
-
-		status = pmc_start(pmc_id);
-		if (status < 0) {
-			PERROR("pmc_start");
-			goto fail;
-		}
-
-		cpu->pmcs[counter_index] = pmc_id;
-		b->pmcid_to_counter.emplace(pmc_id, ctr);
+		ret++;
 	}
+	return -1;
+}
 
-	ctr->is_valid = true;
-fail:
-	return;
+static std::unique_ptr<bcpid_phys_counter_spec>
+bcpid_construct_phys_counter_spec(
+    const std::unordered_map<std::string, std::string> &pctr_args)
+{
+	static const auto spec_factories = std::to_array<
+	    std::unique_ptr<const bcpid_phys_counter_spec_factory>>(
+	    { std::make_unique<pmc::phys_counter_spec_factory>(),
+		std::make_unique<ibs::phys_counter_spec_factory>() });
+
+	std::unique_ptr<bcpid_phys_counter_spec> spec = nullptr;
+	for (const auto &factory : spec_factories) {
+		spec = factory->parse(pctr_args);
+		// keep trying until a factory claims this entry
+		if (spec != nullptr) {
+			break;
+		}
+	}
+	return spec;
 }
 
 /*
  * Release an allocated PMC counter on all CPUs.
  */
 static void
-bcpid_release_pmc(bcpid *b, const std::string &name)
+bcpid_release_pmc(bcpid *b, bcpid_phys_counter *pctr)
 {
-	bcpid_pmc_counter *ctr = nullptr;
-	int counter_index = 0;
+	INFO("releasing \"%s\" ...", pctr->spec->get_name().c_str());
 
-	for (int i = 0; i < BCPI_MAX_NUM_COUNTER; ++i) {
-		bcpid_pmc_counter *c = &b->pmc_ctrs[i];
-		if (!c->is_valid) {
-			continue;
-		}
-		if (c->name != name) {
-			continue;
-		}
-		ctr = c;
-		counter_index = i;
-		break;
-	}
-
-	if (!ctr) {
-		MSG("cannot release %s: does not exist", name.c_str());
-		return;
-	}
-
-	MSG("releasing %s", name.c_str());
-
+	// stop all allocated pmc for that counter first
 	for (int i = 0; i < b->num_cpu; ++i) {
 		bcpid_pmc_cpu *cpu = &b->pmc_cpus[i];
-		pmc_id_t pmc_id = cpu->pmcs[counter_index];
+		pmc_id_t &pmc_id = cpu->pmcs[pctr->idx];
+
+		if (pmc_id == PMC_ID_INVALID) {
+			continue;
+		}
+
 		int status = pmc_stop(pmc_id);
 		if (status < 0) {
 			PERROR("pmc_stop");
@@ -1301,37 +1273,241 @@ bcpid_release_pmc(bcpid *b, const std::string &name)
 			PERROR("pmc_release");
 		}
 
-		cpu->pmcs[counter_index] = 0;
-
-		auto it = b->pmcid_to_counter.find(pmc_id);
-		if (it != b->pmcid_to_counter.end()) {
-			b->pmcid_to_counter.erase(it);
-		}
+		b->pmcid_to_phys_counter.erase(pmc_id);
+		pmc_id = PMC_ID_INVALID;
 	}
 
-	ctr->is_valid = false;
-	ctr->hits = 0;
-	ctr->name = "*invalid*";
+	// erase bcpid's vctrs next
+	for (const auto &vctr : pctr->children) {
+		assert(vctr->idx < b->virt_ctrs.size());
+		b->virt_ctrs[vctr->idx] = nullptr;
+	}
+
+	// destroy the pctr as well as its children (same lifecycle)
+	// bound check to double check
+	b->phys_ctrs.at(pctr->idx) = nullptr;
 }
 
 void
 bcpid_release_all(bcpid *b)
 {
-	for (int i = 0; i < BCPI_MAX_NUM_COUNTER; ++i) {
-		bcpid_pmc_counter *c = &b->pmc_ctrs[i];
-		if (c->is_valid)
-			bcpid_release_pmc(b, c->name);
+	for (std::size_t i = 0; i < b->phys_ctrs.size(); ++i) {
+		bcpid_phys_counter *c = b->phys_ctrs[i].get();
+		if (c)
+			bcpid_release_pmc(b, c);
 	}
+}
+
+void
+bcpid_add_callchain_event(const bcpid_virt_counter_spec &vspec,
+    uintfptr_t leaf_pc, const uintfptr_t *callchain, size_t callchain_len,
+    struct bcpid_callchain_context &ctx)
+{
+	const auto *vctr_ctx = vspec.get_context();
+	assert(vctr_ctx != nullptr);
+	const unsigned int vctr_idx = vctr_ctx->vctr.idx;
+	vctr_ctx->vctr.hits++;
+
+	// book keep PC first
+	bcpid_pc_node *from_node = bcpid_get_node_from_pc(&ctx.b, &ctx.proc,
+	    leaf_pc);
+	if (from_node) {
+		++from_node->end_ctr[vctr_idx];
+	} else {
+		bcpid_debug_counter_increment(&ctx.b,
+		    bcpid_debug_callchain_pc_skip);
+	}
+
+	// skip callchain's lp_pc[0]
+	for (size_t i = 1; i < callchain_len; i++) {
+		bcpid_pc_node *to_node = from_node;
+		from_node = bcpid_get_node_from_pc(&ctx.b, &ctx.proc,
+		    callchain[i]);
+
+		if (!to_node || !from_node) {
+			bcpid_debug_counter_increment(&ctx.b,
+			    bcpid_debug_callchain_pc_skip);
+			continue;
+		}
+
+		auto map = &to_node->incoming_edge_map;
+		auto [eit, fresh] = map->try_emplace(from_node);
+		auto edge = &eit->second;
+		if (fresh) {
+			memset(edge->hits, 0, sizeof(edge->hits));
+			edge->from = from_node;
+			edge->to = to_node;
+			++ctx.b.num_edge;
+		}
+		++edge->hits[vctr_idx];
+	}
+}
+
+static bool
+bcpid_alloc_virt_counter_entries(size_t n, const bcpid &b,
+    std::vector<size_t> &out)
+{
+	out.clear();
+
+	// return the indices of the first n free (nullptr) slots
+	for (std::size_t i = 0; i < b.virt_ctrs.size() && out.size() < n; ++i) {
+		if (b.virt_ctrs[i] == nullptr) {
+			out.push_back(i);
+		}
+	}
+
+	return out.size() == n;
+}
+
+/*
+ * Allocate a PMC counter on all CPUs.
+ */
+static int
+bcpid_alloc_pmc(bcpid *b, const std::string &name)
+{
+	// parse stripped key value pairs
+	std::unordered_map<std::string, std::string> pctr_args;
+	bcpid_phys_counter::args bcpid_args {};
+	if (!bcpid_parse_conf_entry(name, bcpid_args, pctr_args)) {
+		WARNING("Invalid configuration \"%s\"", name.c_str());
+		errno = EINVAL;
+		return -1;
+	}
+
+	std::unique_ptr<bcpid_phys_counter_spec> pctr_spec =
+	    bcpid_construct_phys_counter_spec(pctr_args);
+
+	if (!pctr_spec) {
+		WARNING("Invalid configuration \"%s\"", name.c_str());
+		errno = EINVAL;
+		return -1;
+	}
+
+	// ban duplicate counters
+	for (const auto &c : b->phys_ctrs) {
+		if (c && c->spec->get_name() == pctr_spec->get_name()) {
+			WARNING("counter \"%s\" is already allocated",
+			    pctr_spec->get_name().c_str());
+			errno = EEXIST;
+			return -1;
+		}
+	}
+
+	const auto pctr_idx = bcpid_find_free_phys_counter_idx(*b);
+	if (pctr_idx == -1) {
+		errno = ENOMEM;
+		return -1;
+	}
+
+	// get virtual counter specs
+	const auto &vctr_specs = pctr_spec->get_children();
+
+	std::vector<std::unique_ptr<bcpid_virt_counter>> vctrs;
+	std::vector<size_t> vctr_indices;
+
+	if (!bcpid_alloc_virt_counter_entries(vctr_specs.size(), *b,
+		vctr_indices)) {
+		WARNING("Out of free entries for virtual counters of \"%s\"",
+		    name.c_str());
+		errno = ENOMEM;
+		return -1;
+	}
+
+	// add both pctr and vctrs to bcpid first so clean up won't freak out
+	// from this point onward all clean ups must call bcpid_release_pmc
+	assert(vctr_indices.size() == vctr_specs.size());
+	for (std::size_t i = 0; i < vctr_specs.size(); ++i) {
+		const auto &vspec = vctr_specs[i];
+		const auto vidx = vctr_indices[i];
+
+		// create virt counter
+		auto vctr = std::make_unique<bcpid_virt_counter>(vidx,
+		    vspec.get());
+
+		// bind the context (owned by the vctr) to the spec
+		vctr->ctx =
+		    std::make_unique<struct bcpid_virt_counter_spec_context>(
+			*vctr);
+		vspec->set_context(vctr->ctx.get());
+
+		// add to bcpid's vctr array (non owner)
+		assert(b->virt_ctrs[vidx] == nullptr);
+		b->virt_ctrs[vidx] = vctr.get();
+
+		// transfer ownership to vctrs array
+		vctrs.push_back(std::move(vctr));
+	}
+
+	b->phys_ctrs[pctr_idx] = std::make_unique<bcpid_phys_counter>(pctr_idx,
+	    bcpid_args, std::move(pctr_spec), std::move(vctrs));
+	bcpid_phys_counter *pctr = b->phys_ctrs[pctr_idx].get();
+
+	// validity check sample rate
+	if (pctr->spec->is_fixed_rate() || pctr->bcpid_args.sample_rate > 0) {
+		pctr->bcpid_args.sample_ratio = 0;
+	}
+
+	if (pctr->bcpid_args.sample_rate == 0) {
+		// sample_rate should never be zero even for adaptive only
+		// counters otherwise adaptive only counters fall back to
+		// kernel's pmc_mincount
+		pctr->bcpid_args.sample_rate = BCPID_DEFAULT_COUNT;
+
+		if (pctr->bcpid_args.sample_ratio == 0) {
+			// warn if both unset. unsupported config should reject
+			// but fallback for now
+			WARNING(
+			    "Physical counter \"%s\" does not specify sampling rate or ratio. Falling back to default %d ...",
+			    pctr->spec->get_name().c_str(),
+			    BCPID_DEFAULT_COUNT);
+		}
+	}
+
+	// now try to allocate and start
+	int status = 0;
+	for (int i = 0; i < b->num_cpu; ++i) {
+		bcpid_pmc_cpu *cpu = &b->pmc_cpus[i];
+		pmc_id_t pmc_id;
+		uint32_t flags = 0;
+
+		if (pctr->bcpid_args.callchain || pctr->spec->needs_callchain())
+			flags |= PMC_F_CALLCHAIN;
+
+		if (pctr->bcpid_args.usercallchain)
+			flags |= PMC_F_USERCALLCHAIN | PMC_F_CALLCHAIN;
+
+		status = pmc_allocate(pctr->spec->get_name().c_str(),
+		    PMC_MODE_SS, flags, i, &pmc_id,
+		    pctr->bcpid_args.sample_rate);
+		if (status < 0) {
+			PERROR("pmc_allocate");
+			goto fail;
+		}
+
+		cpu->pmcs[pctr->idx] = pmc_id;
+		b->pmcid_to_phys_counter.emplace(pmc_id, pctr);
+
+		status = pmc_start(pmc_id);
+		if (status < 0) {
+			PERROR("pmc_start");
+			goto fail;
+		}
+	}
+	return status;
+
+fail:
+	bcpid_release_pmc(b, pctr);
+	return status;
 }
 
 void
 bcpid_update_adaptive(bcpid *b)
 {
-	for (int i = 0; i < BCPI_MAX_NUM_COUNTER; ++i) {
-		bcpid_pmc_counter *ctr = &b->pmc_ctrs[i];
+	for (std::size_t i = 0; i < b->phys_ctrs.size(); ++i) {
+		const bcpid_phys_counter *ctr = b->phys_ctrs[i].get();
 
 		// Ignore invalid or fixed sample rate counters
-		if (!ctr->is_valid || ctr->sample_ratio == 0) {
+		if (!ctr || ctr->bcpid_args.sample_ratio == 0) {
 			continue;
 		}
 
@@ -1340,12 +1516,16 @@ bcpid_update_adaptive(bcpid *b)
 			bcpid_pmc_cpu *cpu = &b->pmc_cpus[j];
 			pmc_id_t pmc_id = cpu->pmcs[i];
 
+			if (pmc_id == PMC_ID_INVALID) {
+				continue;
+			}
+
 			status = pmc_stop(pmc_id);
 			if (status < 0) {
 				PERROR("pmc_stop");
 			}
 
-			status = pmc_set(pmc_id, ctr->sample_rate);
+			status = pmc_set(pmc_id, ctr->bcpid_args.sample_rate);
 			if (status < 0) {
 				PERROR("pmc_set");
 			}
@@ -1361,50 +1541,56 @@ bcpid_update_adaptive(bcpid *b)
 static int
 bcpid_parse_config(bcpid *b)
 {
-	int status;
-	const struct pmc_cpuinfo *cpuinfo;
+	const char *conf_name;
+	char default_conf_name[128];
 
-	status = pmc_cpuinfo(&cpuinfo);
-	if (status < 0) {
-		PERROR("pmc_cpuinfo");
+	if (!b->config_file.empty()) {
+		conf_name = b->config_file.c_str();
+	} else {
+		int status;
+		const struct pmc_cpuinfo *cpuinfo;
+
+		status = pmc_cpuinfo(&cpuinfo);
+		if (status < 0) {
+			PERROR("pmc_cpuinfo");
+			return status;
+		}
+
+		snprintf(default_conf_name, sizeof(default_conf_name),
+		    "%s.conf", pmc_name_of_cputype(cpuinfo->pm_cputype));
+		conf_name = default_conf_name;
 	}
 
-	// Read name of counters from configuration file named by CPU type
-	// by default
-	const char *cpu_name = pmc_name_of_cputype(cpuinfo->pm_cputype);
-	const char *suffix = ".conf";
-	char conf_name[128];
-
-	strcpy(conf_name, "conf/");
-	strcat(conf_name, cpu_name);
-	strcat(conf_name, suffix);
-
-	MSG("Reading config %s...", conf_name);
+	INFO("Reading config %s...", conf_name);
 	FILE *file = fopen(conf_name, "r");
 	if (!file) {
-		SYSERROR("Could not open configuration file '%s'", conf_name);
-		exit(EX_NOINPUT);
+		ERROR("Could not open configuration file '%s'", conf_name);
+		return -1;
 	}
 
-	b->adaptive = false;
-
 	for (;;) {
-		char ctr[128];
-		char *s = fgets(ctr, 127, file);
+		char ctr[512];
+		char *s = fgets(ctr, sizeof(ctr), file);
 		if (!s) {
 			break;
 		}
 		ctr[strcspn(ctr, "\r\n")] = 0;
 
-		if (ctr[0] == '#')
+		if (ctr[0] == '#' || ctr[0] == '\0')
 			continue;
 
-		bcpid_alloc_pmc(b, ctr);
+		if (bcpid_alloc_pmc(b, ctr) != 0) {
+			PERROR("bcpid_alloc_pmc");
+			fclose(file);
+			return -1;
+		}
 	}
 
 	if (bcpid_num_active_counter(b) == 0) {
-		SYSERROR("No active counters!");
-		exit(EX_CONFIG);
+		ERROR("No active counters!");
+		errno = ENOENT;
+		fclose(file);
+		return -1;
 	}
 
 	return 0;
@@ -1414,52 +1600,58 @@ static void
 bcpid_setup_pmc(bcpid *b)
 {
 	int status;
-	b->num_cpu = pmc_ncpu();
-	b->selfpid = getpid();
-	b->procstat = procstat_open_sysctl();
+
 	b->kevent_in_size = 0;
 	b->kevent_out_size = BCPID_KEVENT_MAX_BATCH_SIZE;
 
-	memset(b->pmc_ctrs, 0, sizeof(b->pmc_ctrs));
-	memset(b->pmc_cpus, 0, sizeof(b->pmc_cpus));
-	memset(b->pmclog_events, 0, sizeof(b->pmclog_events));
+	b->num_cpu = pmc_ncpu();
+	if (b->num_cpu < 1 || b->num_cpu > BCPID_MAX_CPU) {
+		PERROR("pmc_ncpu");
+		exit(EX_OSERR);
+	}
+
+	b->selfpid = getpid();
+	b->procstat = procstat_open_sysctl();
+	if (!b->procstat) {
+		PERROR("procstat_open_sysctl");
+		exit(EX_OSERR);
+	}
 
 	status = pipe(b->pipefd);
 	if (status < 0) {
 		PERROR("pipe");
+		exit(EX_OSERR);
 	}
 
 	status = pipe2(b->non_block_pipefd, O_NONBLOCK);
 	if (status < 0) {
 		PERROR("pipe2");
+		exit(EX_OSERR);
 	}
 
 	status = pmc_configure_logfile(b->pipefd[1]);
 	if (status < 0) {
 		PERROR("pmc_configure_logfile");
+		exit(EX_OSERR);
 	}
 
 	b->pmclog_handle = pmclog_open(b->non_block_pipefd[0]);
 	if (!b->pmclog_handle) {
 		PERROR("pmclog_open");
+		exit(EX_OSERR);
 	}
 
 	bcpid_register_handlers(b);
 
-	int f = fcntl(STDIN_FILENO, F_GETFL);
-	status = fcntl(STDIN_FILENO, F_SETFL, f | O_NONBLOCK);
-	if (status < 0) {
-		PERROR("fcntl");
-	}
-
 	b->kqueue_fd = kqueue();
 	if (b->kqueue_fd < 0) {
 		PERROR("kqueue");
+		exit(EX_OSERR);
 	}
 
 	bcpid_kevent_set(
 	    b, b->non_block_pipefd[0], EVFILT_READ, EV_ADD, 0, 0, 0);
-	bcpid_kevent_set(b, STDIN_FILENO, EVFILT_READ, EV_ADD, 0, 0, 0);
+
 	bcpid_kevent_set(
 	    b, BCPID_TIMER_MAGIC, EVFILT_TIMER, EV_ADD, 0, BCPID_INTERVAL, 0);
 	bcpid_kevent_set(b, SIGTERM, EVFILT_SIGNAL, EV_ADD, 0, 0, 0);
@@ -1470,20 +1662,15 @@ bcpid_setup_pmc(bcpid *b)
 	status = pthread_create(
 	    &b->pmclog_forward_thr, 0, bcpid_pmclog_thread_main, b);
 	if (status != 0) {
-		SYSERROR("pthred_create: %s", strerror(status));
+		ERROR("pthread_create: %s", strerror(status));
+		exit(EX_OSERR);
 	}
 
-	// Read name of counters from argv, if present
-	if (b->pmc_override) {
-		std::vector<std::string> pmcs = string_split(
-		    b->default_pmc, ";");
-		for (auto &p : pmcs) {
-			bcpid_alloc_pmc(b, p);
-		}
-		return;
+	status = bcpid_parse_config(b);
+	if (status != 0) {
+		PERROR("bcpid_parse_config");
+		exit(EX_OSERR);
 	}
-
-	bcpid_parse_config(b);
 
 	b->first_callchain = false;
 }
@@ -1491,17 +1678,20 @@ bcpid_setup_pmc(bcpid *b)
 /*
  * PMCLOG event dispatcher
  */
-static void
+static int
 bcpid_handle_pmclog(bcpid *b)
 {
 	struct pmclog_ev ev;
+	int status = 0;
 	for (;;) {
 		pmclog_read(b->pmclog_handle, &ev);
 		if (ev.pl_state != PMCLOG_OK) {
 			if (ev.pl_state != PMCLOG_REQUIRE_DATA) {
 				const char *state_name =
 				    g_bcpid_pmclog_state_name[ev.pl_state];
-				SYSERROR("pmclog broken: %s", state_name);
+				ERROR("pmclog broken: %s", state_name);
+				status = -1;
+				errno = EINVAL;
 			}
 			break;
 		}
@@ -1515,69 +1705,33 @@ bcpid_handle_pmclog(bcpid *b)
 			handler(b, &ev);
 		}
 	}
-}
-
-static void
-bcpid_start_all(bcpid *b)
-{
-	for (int i = 0; i < BCPI_MAX_NUM_COUNTER; ++i) {
-		bcpid_pmc_counter *c = &b->pmc_ctrs[i];
-		if (!c->is_valid) {
-			continue;
-		}
-
-		for (int j = 0; j < b->num_cpu; ++j) {
-			bcpid_pmc_cpu *cpu = &b->pmc_cpus[j];
-			int status = pmc_start(cpu->pmcs[i]);
-			if (status < 0) {
-				PERROR("pmc_start");
-			}
-		}
-	}
-}
-
-static void
-bcpid_stop_all(bcpid *b)
-{
-	for (int i = 0; i < BCPI_MAX_NUM_COUNTER; ++i) {
-		bcpid_pmc_counter *c = &b->pmc_ctrs[i];
-		if (!c->is_valid) {
-			continue;
-		}
-
-		for (int j = 0; j < b->num_cpu; ++j) {
-			bcpid_pmc_cpu *cpu = &b->pmc_cpus[j];
-			int status = pmc_stop(cpu->pmcs[i]);
-			if (status < 0) {
-				PERROR("pmc_stop");
-			}
-		}
-	}
+	return status;
 }
 
 static void
 bcpid_print_stats(bcpid *b)
 {
-	MSG("Statistics:");
-	MSG("\t%ld processes", b->pid_to_program.size());
+	INFO("Statistics:");
+	INFO("\t%ld processes", b->pid_to_program.size());
 
-	MSG("\t%ld objects", b->path_to_object.size());
-	MSG("\t%d nodes", b->num_node);
-	MSG("\t%d edges", b->num_edge);
+	INFO("\t%ld objects", b->path_to_object.size());
+	INFO("\t%d nodes", b->num_node);
+	INFO("\t%d edges", b->num_edge);
 	for (int i = 0; i < bcpid_debug_counter_max; ++i) {
-		MSG("\t%s: %ld", g_bcpid_debug_counter_name[i],
+		INFO("\t%s: %ld", g_bcpid_debug_counter_name[i],
 		    b->debug_counter[i]);
 	}
 
-	MSG("Active counters:");
-	for (int i = 0; i < BCPI_MAX_NUM_COUNTER; ++i) {
-		bcpid_pmc_counter *c = &b->pmc_ctrs[i];
-		if (!c->is_valid) {
+	INFO("Active physical counters:");
+	for (std::size_t i = 0; i < b->phys_ctrs.size(); ++i) {
+		const bcpid_phys_counter *c = b->phys_ctrs[i].get();
+		if (!c) {
 			continue;
 		}
 
-		MSG("\t%s sample_rate=%d sample_ratio=%d %lu", c->name.c_str(),
-		    c->sample_rate, c->sample_ratio, c->hits);
+		INFO("\t%s sample_rate=%u sample_ratio=%u %lu",
+		    c->spec->get_name().c_str(), c->bcpid_args.sample_rate,
+		    c->bcpid_args.sample_ratio, c->hits);
 	}
 }
 
@@ -1627,18 +1781,16 @@ bcpid_handle_timer(bcpid *b)
 #define PID_GAIN (25)
 #define PID_BOUND (100000)
 
-	if (b->adaptive) {
 		static int64_t pid_int = 0;
 		static int64_t pid_deriv = 0;
 		static int64_t pid_old = 0;
-		static rusage r_prev = { { 0, 0 } };
-		int64_t pid_err, pid_out;
+	static rusage r_prev = {};
+	int64_t pid_err, pid_out;
 
-		getrusage(RUSAGE_SELF, &r);
+	getrusage(RUSAGE_SELF, &r);
 
-		new_time = tv_to_usec(&r.ru_utime) + tv_to_usec(&r.ru_stime);
-		old_time = tv_to_usec(&r_prev.ru_utime) +
-		    tv_to_usec(&r_prev.ru_stime);
+	new_time = tv_to_usec(&r.ru_utime) + tv_to_usec(&r.ru_stime);
+	old_time = tv_to_usec(&r_prev.ru_utime) + tv_to_usec(&r_prev.ru_stime);
 		time_diff = new_time - old_time;
 
 		pid_err = time_diff -
@@ -1656,10 +1808,10 @@ bcpid_handle_timer(bcpid *b)
 		    (pid_deriv - pid_err) * PID_Kd;
 		pid_out /= (PID_DIVIDER * PID_GAIN);
 
-		LOG("pid_int %ld pid_deriv %ld time_diff %ld pid_err %ld pid_out %ld",
-		    pid_int, pid_deriv - pid_err, time_diff, pid_err, pid_out);
+	INFO("pid_int %ld pid_deriv %ld time_diff %ld pid_err %ld pid_out %ld",
+	    pid_int, pid_deriv - pid_err, time_diff, pid_err, pid_out);
 
-		pid_int += pid_err;
+	pid_int += pid_err;
 		pid_deriv = pid_err;
 		r_prev = r;
 
@@ -1672,39 +1824,38 @@ bcpid_handle_timer(bcpid *b)
 			pid_out = 1000;
 
 		uint64_t sample_total = 0;
-		for (int i = 0; i < BCPI_MAX_NUM_COUNTER; ++i) {
-			bcpid_pmc_counter *ctr = &b->pmc_ctrs[i];
+	for (std::size_t i = 0; i < b->phys_ctrs.size(); ++i) {
+		const bcpid_phys_counter *ctr = b->phys_ctrs[i].get();
 
-			// Ignore invalid or fixed sample rate counters
-			if (!ctr->is_valid || ctr->sample_ratio == 0) {
-				continue;
-			}
-
-			sample_total += ctr->sample_ratio;
+		// Ignore invalid or fixed sample rate counters
+		if (!ctr || ctr->bcpid_args.sample_ratio == 0) {
+			continue;
 		}
 
-		for (int i = 0; i < BCPI_MAX_NUM_COUNTER; ++i) {
-			bcpid_pmc_counter *ctr = &b->pmc_ctrs[i];
-
-			if (!ctr->is_valid || ctr->sample_ratio == 0) {
-				continue;
-			}
-
-			ctr->sample_rate = pid_out * ctr->sample_ratio /
-			    sample_total;
-		}
-
-		/*
-		 * Reduce the number of changes to the sample rate
-		 */
-		if ((pid_old < pid_out) ? (pid_old < pid_out + PID_BOUND) :
-						(pid_old > pid_out + PID_BOUND)) {
-			DLOG("Update sample rate");
-			bcpid_update_adaptive(b);
-		}
-
-		pid_old = pid_out;
+		sample_total += ctr->bcpid_args.sample_ratio;
 	}
+
+	for (std::size_t i = 0; i < b->phys_ctrs.size(); ++i) {
+		bcpid_phys_counter *ctr = b->phys_ctrs[i].get();
+
+		if (!ctr || ctr->bcpid_args.sample_ratio == 0) {
+			continue;
+		}
+
+		ctr->bcpid_args.sample_rate = pid_out *
+		    ctr->bcpid_args.sample_ratio / sample_total;
+	}
+
+	/*
+	 * Reduce the number of changes to the sample rate
+	 */
+		if ((pid_old < pid_out) ? (pid_old < pid_out + PID_BOUND) :
+				  (pid_old > pid_out + PID_BOUND)) {
+		DEBUG("Update sample rate");
+		bcpid_update_adaptive(b);
+	}
+
+	pid_old = pid_out;
 
 	if (verbose && ((timer_counter++ % 60) == 0)) {
 		status = getrusage(RUSAGE_SELF, &r);
@@ -1720,14 +1871,17 @@ bcpid_handle_timer(bcpid *b)
 
 		r_old = r;
 
-		MSG("Memory Max RSS %lu MiB, CPU %lu ms", r.ru_maxrss / 1024,
+		INFO("Memory Max RSS %lu MiB, CPU %lu ms", r.ru_maxrss / 1024,
 		    time_diff / 1000);
 	}
 
 	bcpid_collect_struct_stat(b, &stats);
 	if (stats.num_edge > b->edge_collect_threshold ||
 	    stats.num_node > b->node_collect_threshold) {
-		MSG("saving...");
+		INFO("saving...");
+		// always flush = false
+		// we are over the limit but can keep going
+		// mostly more mem consumption anyway
 		bcpid_save(b);
 	}
 
@@ -1739,14 +1893,18 @@ bcpid_handle_timer(bcpid *b)
 static void
 bcpid_shutdown(bcpid *b)
 {
-	pmclog_close(b->pmclog_handle);
+	if (b->pmclog_handle) {
+		pmclog_close(b->pmclog_handle);
+		b->pmclog_handle = nullptr;
+
+		/* Kernel returns EINVAL when no logfile was configured. */
+		int status = pmc_configure_logfile(-1);
+		if (status < 0 && errno != EINVAL) {
+			PERROR("pmc_configure_logfile");
+		}
+	}
 
 	bcpid_release_all(b);
-
-	int status = pmc_configure_logfile(-1);
-	if (status < 0) {
-		PERROR("pmc_configure_logfile");
-	}
 }
 
 static void
@@ -1757,7 +1915,7 @@ bcpid_report(bcpid *b)
 		if (!spec->name) {
 			continue;
 		}
-		MSG("%s fired %lu times", spec->name, spec->num_fire);
+		INFO("%s fired %lu times", spec->name, spec->num_fire);
 	}
 
 	bcpid_report_pmc_ctr(b);
@@ -1812,84 +1970,12 @@ bcpid_print_pmcs()
 }
 
 static void
-bcpid_help()
-{
-	printf("alloc       Allocate a new PMC\n");
-	printf("release     Release a PMC\n");
-	printf("pmcs        Show all supported PMCs\n");
-	printf("reload      Reload configuration file\n");
-	printf("stats       Show statistics\n");
-	printf("save        Save collected data\n");
-	printf("start       Start all PMCs\n");
-	printf("stop        Stop all PMCs\n");
-	printf("quit        Exit bcpid\n");
-	printf("help        Show this message\n");
-}
-
-static void
-bcpid_handle_stdin(bcpid *b)
-{
-	char line[128];
-	int r = read(STDIN_FILENO, line, 128);
-	if (r <= 0) {
-		PERROR("read");
-		return;
-	}
-
-	const char *delim = " \n";
-	char *arg = strtok(line, delim);
-	if (!arg) {
-		goto fail;
-	}
-
-	if (!strcmp(arg, "alloc")) {
-		char *name = strtok(0, delim);
-		if (!name) {
-			goto fail;
-		}
-
-		char *ctr = strtok(0, delim);
-		bcpid_alloc_pmc(b, name, ctr ? atoi(ctr) : b->default_count);
-	} else if (!strcmp(arg, "release")) {
-		char *name = strtok(0, delim);
-		if (!name) {
-			goto fail;
-		}
-		bcpid_release_pmc(b, name);
-	} else if (!strcmp(arg, "pmcs")) {
-		bcpid_print_pmcs();
-	} else if (!strcmp(arg, "stats")) {
-		bcpid_print_stats(b);
-	} else if (!strcmp(arg, "save")) {
-		bcpid_save(b);
-	} else if (!strcmp(arg, "stop")) {
-		bcpid_stop_all(b);
-	} else if (!strcmp(arg, "start")) {
-		bcpid_start_all(b);
-	} else if (!strcmp(arg, "reload")) {
-		bcpid_save(b);
-		bcpid_release_all(b);
-		bcpid_parse_config(b);
-	} else if (!strcmp(arg, "quit")) {
-		b->g_quit = 1;
-	} else if (!strcmp(arg, "help")) {
-		bcpid_help();
-	} else {
-		MSG("unknown command: %s", arg);
-	}
-
-	return;
-fail:
-	(void)0;
-}
-
-static void
 bcpid_main_loop(bcpid *b)
 {
 	while (!b->g_quit) {
-		int r = kevent(b->kqueue_fd, b->kevent_in_batch,
-		    b->kevent_in_size, b->kevent_out_batch, b->kevent_out_size,
-		    0);
+		int r = kevent(b->kqueue_fd, b->kevent_in_batch.data(),
+		    b->kevent_in_size, b->kevent_out_batch.data(),
+		    b->kevent_out_size, 0);
 		b->kevent_in_size = 0;
 		if (r < 0) {
 			PERROR("kqueue");
@@ -1901,11 +1987,10 @@ bcpid_main_loop(bcpid *b)
 			if (ke->filter == EVFILT_READ) {
 				if (ke->ident ==
 				    (unsigned long)b->non_block_pipefd[0]) {
-					bcpid_handle_pmclog(b);
-				}
-
-				if (ke->ident == STDIN_FILENO) {
-					bcpid_handle_stdin(b);
+					if (bcpid_handle_pmclog(b) != 0) {
+						bcpid_save(b);
+						b->g_quit = 1;
+					}
 				}
 			}
 
@@ -1918,14 +2003,23 @@ bcpid_main_loop(bcpid *b)
 			if (ke->filter == EVFILT_SIGNAL) {
 				if (ke->ident == SIGTERM ||
 				    ke->ident == SIGINT) {
-					MSG("Received SIGTERM");
+					INFO("Received SIGTERM");
+					bcpid_save(b);
 					b->g_quit = 1;
 				}
 				if (ke->ident == SIGHUP) {
-					MSG("Received SIGHUP");
-					bcpid_save(b);
-					bcpid_release_all(b);
-					bcpid_parse_config(b);
+					INFO("Received SIGHUP");
+					if (bcpid_save(b) == 0) {
+						// if we can't save the file
+						// abort the reload and run with
+						// old counters to not lose any
+						// data
+						bcpid_release_all(b);
+						if (bcpid_parse_config(b) !=
+						    0) {
+							b->g_quit = 1;
+						}
+					}
 				}
 				if (ke->ident == SIGINFO) {
 					bcpid_print_stats(b);
@@ -1933,45 +2027,37 @@ bcpid_main_loop(bcpid *b)
 			}
 		}
 	}
-
-	bcpid_save(b);
 }
 
 static void
 usage()
 {
 	fprintf(stderr,
-	    "Usage: bcpid [-c count] [-p pmc1;pmc2;...] [-o dir]\n"
+	    "Usage: bcpid [-c config] [-o dir]\n"
 	    "\t-L            List PMCs\n"
-	    "\t-a %%cpu       Target CPU usage (default: 5%%)\n"
+	    "\t-a %%cpu      Target CPU usage (default: 5%%)\n"
 	    "\t-c config     Configuration file\n"
 	    "\t-f            Foreground\n"
 	    "\t-h            Help\n"
-	    "\t-n rate       Sampling rate\n"
 	    "\t-o dir        Output directory\n"
-	    "\t-p pmc        PMCs to monitor\n"
 	    "\t-l logfile    Log bcpi daemon\n"
 	    "\t-v            Verbose\n");
 }
 
-static bool
+static int
 bcpid_parse_options(bcpid *b, int argc, const char *argv[])
 {
 	int opt;
 	struct stat s;
 
 	b->config_file = "";
-	b->default_count = BCPID_DEFAULT_COUNT;
-	b->default_pmc = "";
 	b->default_output_dir = BCPID_OUTPUT_DIRECTORY;
 	b->target_cpu = 5;
-	b->adaptive = true;
-	b->pmc_override = false;
 	b->edge_collect_threshold = BCPID_EDGE_GC_THRESHOLD;
 	b->node_collect_threshold = BCPID_NODE_GC_THRESHOLD;
 	b->object_hash_collect_threshold = BCPID_OBJECT_HASH_GC_THRESHOLD;
 
-	while ((opt = getopt(argc, (char **)argv, "Lc:fhn:o:p:l:va:")) != -1) {
+	while ((opt = getopt(argc, (char **)argv, "Lc:fho:l:a:v")) != -1) {
 		switch (opt) {
 		case 'L': {
 			bcpid_print_pmcs();
@@ -1993,24 +2079,22 @@ bcpid_parse_options(bcpid *b, int argc, const char *argv[])
 			usage();
 			exit(EX_OK);
 		}
-		case 'n':
-			b->default_count = atoi(optarg);
-			break;
 		case 'o': {
 			b->default_output_dir = optarg;
 			break;
 		}
-		case 'p': {
-			b->pmc_override = true;
-			b->default_pmc = optarg;
-			break;
-		}
 		case 'l': {
-			Debug_OpenLog(optarg);
+			if (Debug_OpenLog(optarg) != 0) {
+				PERROR("Debug_OpenLog");
+				exit(EX_OSERR);
+			}
 			break;
 		}
 		case 'v': {
-			verbose++;
+			if (verbose + BCPID_DEFAULT_LOG_LEVEL < LEVEL_DEBUG)
+				verbose++;
+			Debug_SetLevel(static_cast<LOG_LEVEL>(
+			    BCPID_DEFAULT_LOG_LEVEL + verbose));
 			break;
 		}
 		default:
@@ -2027,23 +2111,37 @@ bcpid_parse_options(bcpid *b, int argc, const char *argv[])
 		err_set_file(fopen("/dev/null", "w"));
 	}
 
-	if (stat(BCPID_OUTPUT_DIRECTORY, &s) == -1) {
-		WARNING("Please create directory %s", BCPID_OUTPUT_DIRECTORY);
-		return false;
+	if (stat(b->default_output_dir.c_str(), &s) == -1) {
+		PERROR("stat");
+		WARNING("Please create directory %s",
+		    b->default_output_dir.c_str());
+		return -1;
+	}
+	if (!S_ISDIR(s.st_mode)) {
+		ERROR("%s is not a directory", b->default_output_dir.c_str());
+		return -1;
 	}
 
-	MSG("Default sampling rate is %d", b->default_count);
-	if (b->pmc_override) {
-		MSG("Overriding pmc counters to %s", b->default_pmc.c_str());
-	}
+	INFO("Default sampling rate is %d", BCPID_DEFAULT_COUNT);
 
-	return true;
+	return 0;
 }
 
 int
 main(int argc, const char *argv[])
 {
 	bcpid b = bcpid();
+
+	/*
+	 * pmc ids init to 0, which collides with the first allocated
+	 * pmc_id.
+	 */
+	for (auto &cpu : b.pmc_cpus) {
+		for (auto &pmc_id : cpu.pmcs) {
+			pmc_id = PMC_ID_INVALID;
+		}
+	}
+
 	struct sigaction sa;
 
 	/*
@@ -2052,16 +2150,46 @@ main(int argc, const char *argv[])
 	 * while SIGHUP allows the user to reload the configuration file.
 	 */
 	memset(&sa, 0, sizeof(sa));
-	sigemptyset(&sa.sa_mask);
+
+	int ret = 0;
+
+	ret = sigemptyset(&sa.sa_mask);
+	if (ret != 0) {
+		PERROR("sigemptyset");
+		exit(EX_OSERR);
+	}
+
 	sa.sa_handler = SIG_IGN;
-	sigaction(SIGTERM, &sa, nullptr);
-	sigaction(SIGINT, &sa, nullptr);
-	sigaction(SIGHUP, &sa, nullptr);
 
-	bcpid_pmc_init(&b);
+	ret = sigaction(SIGTERM, &sa, nullptr);
+	if (ret != 0) {
+		PERROR("sigaction - SIGTERM");
+		exit(EX_OSERR);
+	}
 
-	if (!bcpid_parse_options(&b, argc, argv)) {
-		return EX_OK;
+	ret = sigaction(SIGINT, &sa, nullptr);
+	if (ret != 0) {
+		PERROR("sigaction - SIGINT");
+		exit(EX_OSERR);
+	}
+
+	ret = sigaction(SIGHUP, &sa, nullptr);
+	if (ret != 0) {
+		PERROR("sigaction - SIGHUP");
+		exit(EX_OSERR);
+	}
+
+	ret = pmc_init();
+	if (ret != 0) {
+		PERROR("pmc_init");
+		exit(EX_OSERR);
+	}
+
+	Debug_SetLevel(BCPID_DEFAULT_LOG_LEVEL);
+
+	ret = bcpid_parse_options(&b, argc, argv);
+	if (ret != 0) {
+		exit(EX_OSERR);
 	}
 
 	if (!foreground) {
