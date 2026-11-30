@@ -1791,9 +1791,9 @@ bcpid_handle_timer(bcpid *b)
 
 	new_time = tv_to_usec(&r.ru_utime) + tv_to_usec(&r.ru_stime);
 	old_time = tv_to_usec(&r_prev.ru_utime) + tv_to_usec(&r_prev.ru_stime);
-		time_diff = new_time - old_time;
+	time_diff = new_time - old_time;
 
-		pid_err = time_diff -
+	pid_err = time_diff -
 		    (1000LL * BCPID_INTERVAL * b->target_cpu) / 100;
 
 		/*
@@ -1812,8 +1812,8 @@ bcpid_handle_timer(bcpid *b)
 	    pid_int, pid_deriv - pid_err, time_diff, pid_err, pid_out);
 
 	pid_int += pid_err;
-		pid_deriv = pid_err;
-		r_prev = r;
+	pid_deriv = pid_err;
+	r_prev = r;
 
 		/*
 		 * Bound final sample rate by 1k and 100M.
@@ -1849,7 +1849,7 @@ bcpid_handle_timer(bcpid *b)
 	/*
 	 * Reduce the number of changes to the sample rate
 	 */
-		if ((pid_old < pid_out) ? (pid_old < pid_out + PID_BOUND) :
+	if ((pid_old < pid_out) ? (pid_old < pid_out + PID_BOUND) :
 				  (pid_old > pid_out + PID_BOUND)) {
 		DEBUG("Update sample rate");
 		bcpid_update_adaptive(b);
