@@ -73,12 +73,12 @@ static_assert(BCPID_DEFAULT_LOG_LEVEL >= LEVEL_ERROR &&
 // Force sample data to be saved on disk and
 // purged from main memory when number of call graph
 // edges exceeds this number
-#define BCPID_EDGE_GC_THRESHOLD 100000
+#define BCPID_EDGE_GC_THRESHOLD 200000
 
 // Force sample data to be saved on disk and
 // purged from main memory when number of call graph
 // nodes exceeds this number
-#define BCPID_NODE_GC_THRESHOLD 100000
+#define BCPID_NODE_GC_THRESHOLD 200000
 
 // For performance reasons, hashes of object files are cached
 // To prevent cache from growing unbounded, it is cleared
