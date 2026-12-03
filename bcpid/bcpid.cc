@@ -1071,18 +1071,6 @@ bcpid_shutdown(bcpid &b)
 }
 
 static void
-bcpid_report(bcpid &b)
-{
-    for (unsigned int i = 0; i < b.pmclog_events.size(); ++i) {
-        const bcpid_pmclog_event &spec = b.pmclog_events[i];
-        if (std::holds_alternative<std::monostate>(spec.handler)) {
-            continue;
-        }
-        INFO("PMC event type %u fired %lu times.", i, spec.num_fire);
-    }
-}
-
-static void
 bcpid_print_pmcs()
 {
     int status;
@@ -1149,28 +1137,58 @@ bcpid_handle_kevent_read(bcpid &b, int fd)
 static void
 bcpid_print_stats(bcpid &b)
 {
-    INFO("Statistics.");
+    fprintf(stderr, "=== Statistics ===\n");
+
+    fprintf(stderr, "Worker Threads:\n");
+    size_t width = 0;
+    for (const auto &name : BCPID_THREAD_DEBUG_COUNTER_NAME) {
+        if (name.size() > width) {
+            width = name.size();
+        }
+    }
     for (const auto &td : b.thread_contexts) {
-        INFO("\ttd %u: %zu objects, %zu programs, %zu nodes, %zu edges.",
+        fprintf(stderr,
+            "  td %u: %zu objects, %zu programs, %zu nodes, %zu edges.\n",
             td->tid, td->obj_map.size(), td->proc_map.size(), td->num_node,
             td->num_edge);
         for (int i = 0; i < BCPID_DEBUG_THREAD_COUNTER_MAX; ++i) {
-            INFO("\ttd %u %s: %lu.", td->tid,
-                BCPID_THREAD_DEBUG_COUNTER_NAME[i].data(),
+            const std::string_view &name = BCPID_THREAD_DEBUG_COUNTER_NAME[i];
+            fprintf(stderr, "    %s:%*s%lu.\n", name.data(),
+                static_cast<int>(width - name.size() + 1), "",
                 td->debug_counters[i]);
         }
     }
 
-    INFO("Active physical counters.");
-    for (std::size_t i = 0; i < b.phys_ctrs.size(); ++i) {
-        const bcpid_phys_counter *c = b.phys_ctrs[i].get();
+    fprintf(stderr, "\nPMCLog Events:\n");
+    for (unsigned int i = 0; i < b.pmclog_events.size(); ++i) {
+        const bcpid_pmclog_event &spec = b.pmclog_events[i];
+        const std::string_view status = std::holds_alternative<std::monostate>(
+                                            spec.handler) ?
+            "Unregistered" :
+            "Registered";
+
+        fprintf(stderr, "  [%2u] %s:%*s%lu.\n", i, status.data(),
+            static_cast<int>(12 - status.size() + 1), "", spec.num_fire);
+    }
+    fprintf(stderr, "  (see the kernel header for event names)\n");
+
+    fprintf(stderr, "\nPhysical Counters:\n");
+    width = 0;
+    for (const auto &ctr : b.phys_ctrs) {
+        if (ctr && ctr->spec->get_name().size() > width) {
+            width = ctr->spec->get_name().size();
+        }
+    }
+    for (const auto &ctr : b.phys_ctrs) {
+        const bcpid_phys_counter *c = ctr.get();
         if (!c) {
             continue;
         }
 
-        INFO("\t%s sample_rate=%u sample_ratio=%u.",
-            c->spec->get_name().c_str(), c->bcpid_args.sample_rate,
-            c->bcpid_args.sample_ratio);
+        const std::string &name = c->spec->get_name();
+        fprintf(stderr, "  %s:%*ssample_rate=%u sample_ratio=%u.\n",
+            name.c_str(), static_cast<int>(width - name.size() + 1), "",
+            c->bcpid_args.sample_rate, c->bcpid_args.sample_ratio);
     }
 }
 
@@ -1484,8 +1502,8 @@ main(int argc, char *argv[])
 
     bcpid_setup_pmc(b);
     bcpid_main_loop(b);
+    bcpid_print_stats(b);
     bcpid_shutdown(b);
-    bcpid_report(b);
 
     return EX_OK;
 }
