@@ -15,20 +15,20 @@
  */
 
 #include <array>
-#include <assert.h>
-#include <errno.h>
+#include <cassert>
+#include <cerrno>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
 #include <exception>
 #include <fstream>
 #include <iostream>
 #include <mutex>
 #include <pthread_np.h>
-#include <stdarg.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <string>
 #include <string_view>
-#include <time.h>
 
 #include "debug.hh"
 
@@ -103,8 +103,8 @@ Debug_Log(LOG_LEVEL level, const char *fmt, ...)
     off = Debug_Advance(off, n);
 
     const std::string_view prefix = logLevelToPrefix[level];
-    n = snprintf(buf + off, MAX_LOG - off, "[%.*s] - ", (int)prefix.size(),
-        prefix.data());
+    n = snprintf(buf + off, MAX_LOG - off, "[%.*s] - ",
+        static_cast<int>(prefix.size()), prefix.data());
     off = Debug_Advance(off, n);
 
     va_start(ap, fmt);
@@ -117,9 +117,30 @@ Debug_Log(LOG_LEVEL level, const char *fmt, ...)
     }
 
     std::lock_guard<std::mutex> lg(logLock);
+
     if (logStream.is_open()) {
         logStream.write(buf, len);
     }
+}
+
+void
+Debug_Perror(const char *file, int line, const char *func, const char *fmt, ...)
+{
+    char msg[MAX_LOG];
+    char errbuf[MAX_LOG];
+    const int err = errno;
+
+    if (strerror_r(err, errbuf, sizeof(errbuf)) != 0) {
+        std::strncpy(errbuf, "unknown error", sizeof(errbuf));
+    }
+
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    Debug_Log(LEVEL_ERROR, "[%s:%d %s] %s: %s\n", file, line, func, msg,
+        errbuf);
 }
 
 static void

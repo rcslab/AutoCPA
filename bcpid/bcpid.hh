@@ -6,27 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
-#define UNUSED [[maybe_unused]]
-
-#define DISABLE_COPY_MOVE(name)             \
-public:                                     \
-    name(const name &) = delete;            \
-    name &operator=(const name &) = delete; \
-    name(name &&) = delete;                 \
-    name &operator=(name &&) = delete;      \
-                                            \
-private:
-
-#define INTERFACE(name)        \
-    DISABLE_COPY_MOVE(name);   \
-                               \
-public:                        \
-    virtual ~name() = default; \
-                               \
-protected:                     \
-    name() = default;          \
-                               \
-private:
+#include "util.hh"
 
 struct bcpid_virt_counter_spec_context;
 
@@ -67,6 +47,6 @@ public:
         const noexcept = 0;
 };
 
-void bcpid_add_callchain_event(const bcpid_virt_counter_spec &vspec,
+void bcpid_thread_add_callchain_event(const bcpid_virt_counter_spec &vspec,
     uintfptr_t leaf_pc, const uintfptr_t *callchain, size_t callchain_len,
     struct bcpid_callchain_context &ctx);

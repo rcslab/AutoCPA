@@ -3,7 +3,7 @@ SRCS= libbcpi.cc
 INTERNALLIB= yes
 
 CXXSTD=c++23
-CXXFLAGS+= -Wall -Wextra -Werror
+CXXFLAGS+= -O2 -g -Wall -Wextra -Werror
 LDADD= -lelf -lz
 
 MAN =

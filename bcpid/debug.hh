@@ -39,12 +39,13 @@ enum LOG_LEVEL {
 #define DEBUG(fmt, ...)                                                \
     Debug_Log(LEVEL_DEBUG, "[%s:%d %s] " fmt "\n", __FILE__, __LINE__, \
         __func__, ##__VA_ARGS__)
-#define PERROR(fmt, ...)                                                   \
-    Debug_Log(LEVEL_ERROR, "[%s:%d %s] " fmt ": %s\n", __FILE__, __LINE__, \
-        __func__, ##__VA_ARGS__, strerror(errno))
+#define PERROR(fmt, ...) \
+    Debug_Perror(__FILE__, __LINE__, __func__, fmt, ##__VA_ARGS__)
 
 void Debug_Detach();
 int Debug_OpenLog(const std::string &logPath);
 void Debug_Log(LOG_LEVEL level, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
+void Debug_Perror(const char *file, int line, const char *func, const char *fmt,
+    ...) __attribute__((format(printf, 4, 5)));
 bool Debug_SetLevel(LOG_LEVEL level);
