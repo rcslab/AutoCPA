@@ -17,6 +17,12 @@ public class BcpiConfig {
 	/** Whether to analyze control flow after samples. */
 	public static final boolean ANALYZE_FORWARD_FLOW = !checkEnv("BCPI_NO_FORWARD_FLOW");
 
+	/**
+	 * Whether to skip undoing skid for leaf samples.  This should be set
+	 * for IBS data, where the sampled PC is exact and skid does not apply.
+	 */
+	public static final boolean SKIP_UNDO_SKID = checkEnv("BCPI_SKIP_UNDO_SKID");
+
 	/** Inter-procedural analysis depth. */
 	public static final int IPA_DEPTH = intEnv("BCPI_IPA_DEPTH", 1);
 	/** Maximum function size for IPA. */

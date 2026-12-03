@@ -280,7 +280,7 @@ public class StructOrderAnalysis extends BcpiAnalysis {
 		timer("Computing data flow");
 
 		// Use our collected data to infer field access patterns
-		AccessPatterns patterns = new AccessPatterns(cfgs, refs);
+		AccessPatterns patterns = new AccessPatterns(cfgs, refs, BcpiConfig.SKIP_UNDO_SKID);
 		patterns.collect(data);
 		double hitRate = 100.0 * patterns.getHitRate();
 		Log.info("Found patterns for %.2f%% of samples", hitRate);

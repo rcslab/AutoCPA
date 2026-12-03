@@ -37,10 +37,12 @@ public class AccessPatterns {
 	private final LongAdder attributed = new LongAdder();
 	private final BcpiControlFlow cfgs;
 	private final FieldReferences refs;
+	private final boolean skipUndoSkid;
 
-	public AccessPatterns(BcpiControlFlow cfgs, FieldReferences refs) {
+	public AccessPatterns(BcpiControlFlow cfgs, FieldReferences refs, boolean skipUndoSkid) {
 		this.cfgs = cfgs;
 		this.refs = refs;
+		this.skipUndoSkid = skipUndoSkid;
 	}
 
 	/**
@@ -113,6 +115,15 @@ public class AccessPatterns {
 		var inst = listing.getInstructionAt(row.address);
 		if (inst == null) {
 			return row.address;
+		}
+
+		if (this.skipUndoSkid) {
+			// assume the leaf pc is correct
+			if (PcodeUtils.isMemoryAccess(inst)) {
+			    return inst.getAddress();
+			}
+			Log.warn("Cannot skip undo skid as the instruction at %s does not access memory",
+				inst.getAddress());
 		}
 
 		inst = PcodeUtils.tryUndoSkid(inst, PcodeUtils::isFeasibleCacheMiss);
