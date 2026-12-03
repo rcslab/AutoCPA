@@ -58,12 +58,12 @@ constexpr static pid_t BCPID_KERN_PID = -1;
 // Force sample data to be saved on disk and
 // purged from main memory when number of call graph
 // edges exceeds this number
-#define BCPID_EDGE_GC_THRESHOLD 200000
+static constexpr size_t BCPID_EDGE_GC_THRESHOLD = 100000;
 
 // Force sample data to be saved on disk and
 // purged from main memory when number of call graph
 // nodes exceeds this number
-#define BCPID_NODE_GC_THRESHOLD 200000
+static constexpr size_t BCPID_NODE_GC_THRESHOLD = 100000;
 
 // Default sampling interval
 #define BCPID_DEFAULT_COUNT 100000
