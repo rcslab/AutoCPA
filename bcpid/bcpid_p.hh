@@ -6,10 +6,12 @@
 #include <sys/user.h>
 
 #include <libprocstat.h>
+#include <memory_resource>
 #include <mutex>
 #include <semaphore>
 #include <string>
 #include <sysexits.h>
+#include <unordered_map>
 
 #include "../libbcpi/libbcpi.hh"
 #include "BS_thread_pool.hpp"
@@ -21,9 +23,9 @@ static constexpr LOG_LEVEL BCPID_DEFAULT_LOG_LEVEL = LEVEL_WARN;
 static_assert(BCPID_DEFAULT_LOG_LEVEL >= LEVEL_ERROR &&
     BCPID_DEFAULT_LOG_LEVEL < LEVEL_MAX);
 
-// main + 3 workers in total by default (4 threads)
+// main + 4 workers in total by default
 // this worker pool exclusively handles callchain events
-static constexpr unsigned int BCPI_DEFAULT_THREAD_POOL_COUNT = 3;
+static constexpr unsigned int BCPI_DEFAULT_THREAD_POOL_COUNT = 4;
 
 // how many callchain events does a job contain
 // we want larger MAX_JOBS for buffering bursts
@@ -58,12 +60,12 @@ constexpr static pid_t BCPID_KERN_PID = -1;
 // Force sample data to be saved on disk and
 // purged from main memory when number of call graph
 // edges exceeds this number
-static constexpr size_t BCPID_EDGE_GC_THRESHOLD = 100000;
+static constexpr size_t BCPID_EDGE_GC_THRESHOLD = 200000;
 
 // Force sample data to be saved on disk and
 // purged from main memory when number of call graph
 // nodes exceeds this number
-static constexpr size_t BCPID_NODE_GC_THRESHOLD = 100000;
+static constexpr size_t BCPID_NODE_GC_THRESHOLD = 200000;
 
 // Default sampling interval
 #define BCPID_DEFAULT_COUNT 100000
@@ -72,18 +74,71 @@ static constexpr size_t BCPID_NODE_GC_THRESHOLD = 100000;
 // single kqueue call
 #define BCPID_KEVENT_MAX_BATCH_SIZE 16
 
+class bcpid_pc_node;
+class bcpid_object;
+struct bcpid;
+
+// An edge in a call chain graph
+struct bcpid_pc_edge {
+    uint64_t hits[BCPI_MAX_NUM_COUNTER];
+    bcpid_pc_node *from;
+    bcpid_pc_node *to;
+};
+
+// A vertex in a call chain graph
+class bcpid_pc_node {
+    DISABLE_COPY_MOVE(bcpid_pc_node);
+public:
+    uint64_t value;
+    uint64_t flag;
+    bcpid_object *obj;
+    uint64_t end_ctr[BCPI_MAX_NUM_COUNTER];
+
+    // Map downstream node to the edge between nodes, where
+    // counter numbers are actually stored
+    std::pmr::unordered_map<bcpid_pc_node *, bcpid_pc_edge> incoming_edge_map;
+
+    // Used during compression
+    // -1 until assigned during save's first pass; the second pass
+    // asserts that every index it dereferences was assigned
+    int tmp_archive_node_index = -1;
+
+    bcpid_pc_node() = delete;
+    explicit bcpid_pc_node(std::pmr::memory_resource &mr)
+        : value(0)
+        , flag(0)
+        , obj(nullptr)
+        , end_ctr {}
+        , incoming_edge_map(&mr)
+    {
+        incoming_edge_map.max_load_factor(0.75F);
+        incoming_edge_map.reserve(16);
+    }
+};
+
 // Represent a distinct object file (executable or dynamic library)
-struct bcpid_object {
+class bcpid_object {
+    DISABLE_COPY_MOVE(bcpid_object);
+public:
     std::string path;
     struct timespec last_modified;
 
-    std::unordered_map<uint64_t, std::unique_ptr<struct bcpid_pc_node>>
+    std::pmr::unordered_map<uint64_t, std::unique_ptr<bcpid_pc_node>>
         node_map;
 
     // Used during compression
     // -1 until assigned during save's first pass; the second pass
     // asserts that every index it dereferences was assigned
     int tmp_archive_object_index;
+
+    bcpid_object() = delete;
+    explicit bcpid_object(std::pmr::memory_resource &mr)
+        : node_map(&mr)
+        , tmp_archive_object_index(-1)
+    {
+        node_map.max_load_factor(0.75F);
+        node_map.reserve(8192);
+    }
 };
 
 // Represent a mapping inside a process
@@ -101,34 +156,6 @@ struct bcpid_program {
     int pid;
     std::vector<bcpid_program_mapping> mappings;
 };
-
-struct bcpid_pc_node;
-
-// An edge in a call chain graph
-struct bcpid_pc_edge {
-    uint64_t hits[BCPI_MAX_NUM_COUNTER];
-    bcpid_pc_node *from;
-    bcpid_pc_node *to;
-};
-
-// A vertex in a call chain graph
-struct bcpid_pc_node {
-    uint64_t value;
-    uint64_t flag;
-    bcpid_object *obj;
-    uint64_t end_ctr[BCPI_MAX_NUM_COUNTER];
-
-    // Map downstream node to the edge between nodes, where
-    // counter numbers are actually stored
-    std::unordered_map<bcpid_pc_node *, bcpid_pc_edge> incoming_edge_map;
-
-    // Used during compression
-    // -1 until assigned during save's first pass; the second pass
-    // asserts that every index it dereferences was assigned
-    int tmp_archive_node_index = -1;
-};
-
-struct bcpid;
 
 // Store ID of PMC counters allocated per CPU.
 struct bcpid_pmc_cpu {
@@ -241,8 +268,9 @@ public:
     const unsigned int tid;
     const bcpid &b;
     struct procstat *const procstat;
-    std::unordered_map<int, std::unique_ptr<bcpid_program>> proc_map;
-    std::unordered_map<std::string, std::unique_ptr<bcpid_object>> obj_map;
+    std::pmr::unsynchronized_pool_resource pool;
+    std::pmr::unordered_map<int, std::unique_ptr<bcpid_program>> proc_map;
+    std::pmr::unordered_map<std::string, std::unique_ptr<bcpid_object>> obj_map;
     size_t num_node;
     size_t num_edge;
     std::array<unsigned long, BCPID_DEBUG_THREAD_COUNTER_MAX> debug_counters;
@@ -263,11 +291,18 @@ public:
         : tid(tid)
         , b(b)
         , procstat(ps)
+        , proc_map(&pool)
+        , obj_map(&pool)
         , num_node(0)
         , num_edge(0)
         , debug_counters {}
     {
+        proc_map.max_load_factor(0.75F);
+        obj_map.max_load_factor(0.75F);
+        obj_map.reserve(8192);
+        proc_map.reserve(8192);
     }
+
     ~bcpid_thread_context() { procstat_close(procstat); }
 };
 

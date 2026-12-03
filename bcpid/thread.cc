@@ -90,8 +90,7 @@ bcpid_thread_proc_init(bcpid_thread_context &td, pid_t pid)
         auto oit = td.obj_map.find(path);
         bcpid_object *obj;
         if (oit == td.obj_map.end()) {
-            auto o = std::make_unique<bcpid_object>();
-            o->tmp_archive_object_index = -1;
+            auto o = std::make_unique<bcpid_object>(td.pool);
 
             obj = o.get();
 
@@ -185,7 +184,7 @@ bcpid_thread_get_node_from_pc(bcpid_thread_context &td, bcpid_program &proc,
     uint64_t real_addr = pc - mapping->start + mapping->file_offset;
     auto nit = obj->node_map.find(real_addr);
     if (nit == obj->node_map.end()) {
-        auto n = std::make_unique<bcpid_pc_node>();
+        auto n = std::make_unique<bcpid_pc_node>(td.pool);
         node = n.get();
 
         td.num_node++;
@@ -360,8 +359,7 @@ bcpid_thread_replay_kernel_objects(bcpid_thread_context &td)
         auto oit = td.obj_map.find(ko.path);
         bcpid_object *obj;
         if (oit == td.obj_map.end()) {
-            auto o = std::make_unique<bcpid_object>();
-            o->tmp_archive_object_index = -1;
+            auto o = std::make_unique<bcpid_object>(td.pool);
 
             obj = o.get();
 
