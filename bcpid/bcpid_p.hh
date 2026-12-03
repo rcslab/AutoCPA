@@ -21,13 +21,13 @@ static constexpr LOG_LEVEL BCPID_DEFAULT_LOG_LEVEL = LEVEL_WARN;
 static_assert(BCPID_DEFAULT_LOG_LEVEL >= LEVEL_ERROR &&
     BCPID_DEFAULT_LOG_LEVEL < LEVEL_MAX);
 
-// main + 3 worker threads in total by default
+// main + 4 workers in total by default
 // this worker pool exclusively handles callchain events
-static constexpr unsigned int BCPI_DEFAULT_THREAD_POOL_COUNT = 3;
+static constexpr unsigned int BCPI_DEFAULT_THREAD_POOL_COUNT = 4;
 
 // how many callchain events does a job contain
-static constexpr size_t BCPID_PMCLOG_MAX_EVENTS_PER_JOB = 32;
-static constexpr size_t BCPID_PMCLOG_EVENT_MAX_JOBS = 32;
+static constexpr size_t BCPID_PMCLOG_MAX_EVENTS_PER_JOB = 64;
+static constexpr size_t BCPID_PMCLOG_EVENT_MAX_JOBS = 64;
 
 // Special kqueue identifier for periodic timer
 static constexpr unsigned int BCPID_TIMER_MAGIC = 0xbcd1d;
