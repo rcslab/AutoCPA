@@ -6,7 +6,6 @@ import bcpi.BcpiControlFlow;
 import bcpi.BcpiData;
 import bcpi.CacheCostModel;
 import bcpi.FieldReferences;
-import bcpi.Linker;
 import bcpi.StructAbiConstraints;
 import bcpi.StructLayoutOptimizer;
 import bcpi.type.BcpiStruct;
@@ -15,9 +14,7 @@ import bcpi.type.Field;
 import bcpi.type.Layout;
 import bcpi.util.Log;
 
-import ghidra.app.script.GhidraScript;
 import ghidra.program.model.listing.Function;
-import ghidra.program.model.listing.Program;
 
 import com.google.common.base.Throwables;
 import com.google.common.collect.ArrayListMultimap;
@@ -34,8 +31,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;

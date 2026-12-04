@@ -16,13 +16,18 @@ Ghidra
 ------
 
 Our analysis pass depends on Ghidra.
-Running the following script:
+The `scripts/ghidra` helper installs and builds it:
 
 ```
-$ ./scripts/install-ghidra.sh
+$ ./scripts/ghidra list                   # list available release versions
+$ ./scripts/ghidra install <dir>          # download + extract (latest by default)
+$ ./scripts/ghidra patch <patch_dir> <dir>
+$ ./scripts/ghidra compile <dir>          # build the decompiler
 ```
 
-will install a copy of it under `./ghidra`.
+The extracted `ghidra_<version>` tree is placed inside `dir`. The latest
+GitHub release is used by default; pass `--version 12.2` to `install` (or set
+`VERSION=12.2`) to choose a specific release.
 On FreeBSD, this installation will require Linux emulation for some binaries, which you can set up with:
 
 ```
